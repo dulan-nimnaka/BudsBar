@@ -97,6 +97,7 @@ public struct DeviceState: Sendable, Equatable {
     public let rightPlacement: PlacementState
     public let firmwareVersion: TelemetryValue<String>
     public let noiseControl: NoiseControlSettings
+    public let equalizer: EqualizerState
 
     public init(
         model: BudsModel = .unknown,
@@ -106,7 +107,8 @@ public struct DeviceState: Sendable, Equatable {
         leftPlacement: PlacementState = .unknown,
         rightPlacement: PlacementState = .unknown,
         firmwareVersion: TelemetryValue<String> = .unknown,
-        noiseControl: NoiseControlSettings = .unknown
+        noiseControl: NoiseControlSettings = .unknown,
+        equalizer: EqualizerState = .unknown
     ) {
         self.model = model
         self.deviceName = deviceName
@@ -116,6 +118,7 @@ public struct DeviceState: Sendable, Equatable {
         self.rightPlacement = rightPlacement
         self.firmwareVersion = firmwareVersion
         self.noiseControl = noiseControl
+        self.equalizer = equalizer
     }
 
     public static let initial = DeviceState()

@@ -178,6 +178,63 @@ public actor DeviceMonitor {
         updateNoiseControl(currentState.noiseControl.updating(ambientDuringCalls: .known(enabled)))
     }
 
+    // MARK: - Equalizer (Samsung Earbud DSP — Phase 6)
+
+    /// Queries the earbuds' stored EQ preset curves and 9-band custom gains (`CUSTOM_EQUALIZE_RECV`, 105).
+    public func requestCustomEqualizerData() async throws {
+        guard currentState.connectionState.isConnected else {
+            throw TransportError.notConnected
+        }
+        if let response = try await commandQueue.enqueue(
+            EqualizerCommands.requestCustomEqualizerData(),
+            expectingResponseId: SamsungMessageID.customEqualizeRecv.rawValue
+        ) {
+            applyCustomEqualizerPayload(response.payload)
+        }
+    }
+
+    /// Sends a hardware DSP preset selection (`EQUALIZER`, 134).
+    /// Marks `lastDSPCommandAcknowledged = false` until the earbuds acknowledge via `RESP` / status update (`REQ-006`).
+    public func setEqualizerPreset(
+        _ preset: EqualizerPreset,
+        useOneBasedWireIndex: Bool = false
+    ) async throws {
+        try await sendControlCommand(
+            EqualizerCommands.setPreset(preset, useOneBasedWireIndex: useOneBasedWireIndex)
+        )
+        updateEqualizer(
+            currentState.equalizer.updating(
+                activePreset: .known(preset),
+                lastDSPCommandAcknowledged: false
+            )
+        )
+    }
+
+    /// Sends 9-band custom DSP gains (`CUSTOM_EQUALIZE_SEND`, 137) and selects the `.custom` preset.
+    /// Marks `lastDSPCommandAcknowledged = false` until confirmed by earbud response (`REQ-006`).
+    public func applyCustomEqualizer(
+        bands: [Int],
+        useOneBasedWireIndex: Bool = false
+    ) async throws {
+        let normalized = CustomEqualizerProfile.normalizedBands(bands)
+        try await sendControlCommand(EqualizerCommands.setCustomBands(normalized))
+        try await sendControlCommand(
+            EqualizerCommands.setPreset(.custom, useOneBasedWireIndex: useOneBasedWireIndex)
+        )
+        updateEqualizer(
+            currentState.equalizer.updating(
+                activePreset: .known(.custom),
+                customBands: .known(normalized),
+                lastDSPCommandAcknowledged: false
+            )
+        )
+    }
+
+    /// Resets hardware DSP equalizer back to flat Normal preset.
+    public func resetEqualizerToDefaults(useOneBasedWireIndex: Bool = false) async throws {
+        try await setEqualizerPreset(.normal, useOneBasedWireIndex: useOneBasedWireIndex)
+    }
+
     private func sendControlCommand(_ message: SPPMessage) async throws {
         guard currentState.connectionState.isConnected else {
             throw TransportError.notConnected
@@ -206,7 +263,8 @@ public actor DeviceMonitor {
                     leftPlacement: .unknown,
                     rightPlacement: .unknown,
                     firmwareVersion: .unknown,
-                    noiseControl: .unknown
+                    noiseControl: .unknown,
+                    equalizer: .unknown
                 )
             )
             return
@@ -220,7 +278,8 @@ public actor DeviceMonitor {
             leftPlacement: currentState.leftPlacement,
             rightPlacement: currentState.rightPlacement,
             firmwareVersion: currentState.firmwareVersion,
-            noiseControl: currentState.noiseControl
+            noiseControl: currentState.noiseControl,
+            equalizer: currentState.equalizer
         )
         publishState(merged)
 
@@ -272,6 +331,14 @@ public actor DeviceMonitor {
                 await logger.log(.warning, category: "Device", "Ignored malformed NOISE_CONTROLS_UPDATE payload (\(message.payload.count)B)")
             }
 
+        case .customEqualizeRecv:
+            applyCustomEqualizerPayload(message.payload)
+
+        case .resp:
+            if currentState.equalizer.activePreset != .unknown {
+                updateEqualizer(currentState.equalizer.updating(lastDSPCommandAcknowledged: true))
+            }
+
         case .debugBuildInfo, .versionInfo:
             applyFirmwarePayload(message.payload)
 
@@ -281,6 +348,16 @@ public actor DeviceMonitor {
     }
 
     private func applyStatusTelemetry(_ decoded: DecodedStatusTelemetry) {
+        let nextEqualizer: EqualizerState
+        if let preset = decoded.equalizerPreset {
+            nextEqualizer = currentState.equalizer.updating(
+                activePreset: preset,
+                lastDSPCommandAcknowledged: preset != .unknown
+            )
+        } else {
+            nextEqualizer = currentState.equalizer
+        }
+
         let updated = DeviceState(
             model: currentState.model,
             deviceName: currentState.deviceName,
@@ -289,9 +366,26 @@ public actor DeviceMonitor {
             leftPlacement: decoded.leftPlacement,
             rightPlacement: decoded.rightPlacement,
             firmwareVersion: currentState.firmwareVersion,
-            noiseControl: decoded.noiseControl ?? currentState.noiseControl
+            noiseControl: decoded.noiseControl ?? currentState.noiseControl,
+            equalizer: nextEqualizer
         )
         publishState(updated)
+    }
+
+    private func applyCustomEqualizerPayload(_ payload: Data) {
+        guard let decoded = DeviceTelemetryDecoder.decodeCustomEqualizerData(payload) else {
+            Task { [logger] in
+                await logger.log(.warning, category: "Device", "Ignored malformed CUSTOM_EQUALIZE_RECV payload (\(payload.count)B)")
+            }
+            return
+        }
+        updateEqualizer(
+            currentState.equalizer.updating(
+                customBands: .known(decoded.customBands),
+                presetCurves: decoded.presetCurves,
+                lastDSPCommandAcknowledged: true
+            )
+        )
     }
 
     private func applyFirmwarePayload(_ payload: Data) {
@@ -305,7 +399,8 @@ public actor DeviceMonitor {
             leftPlacement: currentState.leftPlacement,
             rightPlacement: currentState.rightPlacement,
             firmwareVersion: decodedVersion,
-            noiseControl: currentState.noiseControl
+            noiseControl: currentState.noiseControl,
+            equalizer: currentState.equalizer
         )
         publishState(updated)
     }
@@ -319,7 +414,23 @@ public actor DeviceMonitor {
             leftPlacement: currentState.leftPlacement,
             rightPlacement: currentState.rightPlacement,
             firmwareVersion: currentState.firmwareVersion,
-            noiseControl: noiseControl
+            noiseControl: noiseControl,
+            equalizer: currentState.equalizer
+        )
+        publishState(updated)
+    }
+
+    private func updateEqualizer(_ equalizer: EqualizerState) {
+        let updated = DeviceState(
+            model: currentState.model,
+            deviceName: currentState.deviceName,
+            connectionState: currentState.connectionState,
+            battery: currentState.battery,
+            leftPlacement: currentState.leftPlacement,
+            rightPlacement: currentState.rightPlacement,
+            firmwareVersion: currentState.firmwareVersion,
+            noiseControl: currentState.noiseControl,
+            equalizer: equalizer
         )
         publishState(updated)
     }

@@ -95,6 +95,13 @@ public final class AppStateStore {
         }
     }
 
+    public func setEqualizerPreset(_ preset: EqualizerPreset) {
+        guard let deviceMonitor else { return }
+        Task {
+            try? await deviceMonitor.setEqualizerPreset(preset)
+        }
+    }
+
     public func shutdown() async {
         stateObservationTask?.cancel()
         stateObservationTask = nil
@@ -103,10 +110,9 @@ public final class AppStateStore {
     }
 }
 
-/// Honest Phase 5 menu bar quick panel: displays real discovery, connection,
+/// Honest Phase 6 menu bar quick panel: displays real discovery, connection,
 /// live battery/placement/charging cards (explicit "—" when unknown),
-/// backend-wired Noise Control mode selector, and read-only firmware.
-/// EQ and Touch controls remain omitted until Phases 6–7 implement their backends.
+/// backend-wired Noise Control mode selector, Earbud DSP Equalizer selector, and read-only firmware.
 struct FoundationPopoverView: View {
     let store: AppStateStore
     let onQuit: () -> Void
@@ -181,6 +187,37 @@ struct FoundationPopoverView: View {
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
                     }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Equalizer (\(store.deviceState.equalizer.engineKind.rawValue))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if store.deviceState.equalizer.activePreset != .unknown {
+                            Text(store.deviceState.equalizer.lastDSPCommandAcknowledged ? "Confirmed" : "Pending")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Menu {
+                        ForEach(EqualizerPreset.builtInPresets) { preset in
+                            Button(preset.displayName) {
+                                store.setEqualizerPreset(preset)
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text(store.deviceState.equalizer.activePreset.value?.displayName ?? "Unknown")
+                                .font(.caption)
+                            Spacer()
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.small)
                 }
 
                 HStack {
