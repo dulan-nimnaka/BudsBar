@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Main-actor UI state store observing `BluetoothManager` immutable snapshots.
+/// Main-actor UI state store observing `DeviceMonitor` (or `BluetoothManager`) immutable snapshots.
 @MainActor
 @Observable
 public final class AppStateStore {
@@ -11,16 +11,19 @@ public final class AppStateStore {
     public let capabilities: Buds3ProCapabilities
 
     private let bluetoothManager: BluetoothManager?
+    private let deviceMonitor: DeviceMonitor?
     private var stateObservationTask: Task<Void, Never>?
 
     public init(
         deviceState: DeviceState = .initial,
         capabilities: Buds3ProCapabilities = .buds3ProDefault,
-        bluetoothManager: BluetoothManager? = nil
+        bluetoothManager: BluetoothManager? = nil,
+        deviceMonitor: DeviceMonitor? = nil
     ) {
         self.deviceState = deviceState
         self.capabilities = capabilities
         self.bluetoothManager = bluetoothManager
+        self.deviceMonitor = deviceMonitor
     }
 
     public func apply(_ newState: DeviceState) {
@@ -28,17 +31,33 @@ public final class AppStateStore {
     }
 
     public func startObserving() {
-        guard let bluetoothManager, stateObservationTask == nil else { return }
-        stateObservationTask = Task { [weak self] in
-            await bluetoothManager.start()
-            let permission = await bluetoothManager.permissionStatus()
-            await MainActor.run {
-                self?.permissionStatus = permission
+        guard stateObservationTask == nil else { return }
+
+        if let deviceMonitor, let bluetoothManager {
+            stateObservationTask = Task { [weak self] in
+                await deviceMonitor.start()
+                let permission = await bluetoothManager.permissionStatus()
+                await MainActor.run {
+                    self?.permissionStatus = permission
+                }
+                let stream = deviceMonitor.stateUpdates
+                for await state in stream {
+                    guard let self else { break }
+                    self.deviceState = state
+                }
             }
-            let stream = bluetoothManager.stateUpdates
-            for await state in stream {
-                guard let self else { break }
-                self.deviceState = state
+        } else if let bluetoothManager {
+            stateObservationTask = Task { [weak self] in
+                await bluetoothManager.start()
+                let permission = await bluetoothManager.permissionStatus()
+                await MainActor.run {
+                    self?.permissionStatus = permission
+                }
+                let stream = bluetoothManager.stateUpdates
+                for await state in stream {
+                    guard let self else { break }
+                    self.deviceState = state
+                }
             }
         }
     }
@@ -72,12 +91,14 @@ public final class AppStateStore {
     public func shutdown() async {
         stateObservationTask?.cancel()
         stateObservationTask = nil
+        await deviceMonitor?.stop()
         await bluetoothManager?.stop()
     }
 }
 
-/// Honest Phase 2 menu bar quick panel: displays real discovery and RFCOMM connection controls only.
-/// Battery, ANC, EQ, and touch controls are intentionally omitted until their protocol backends ship.
+/// Honest Phase 4 menu bar quick panel: displays real discovery, connection,
+/// live battery/placement/charging cards (explicit "—" when unknown), and read-only firmware.
+/// ANC, EQ, and Touch controls remain omitted until Phases 5–7 implement their backends.
 struct FoundationPopoverView: View {
     let store: AppStateStore
     let onQuit: () -> Void
@@ -107,6 +128,37 @@ struct FoundationPopoverView: View {
             Divider()
 
             if store.deviceState.connectionState.isConnected {
+                HStack(spacing: 8) {
+                    batteryCard(
+                        title: "Left",
+                        percent: store.deviceState.battery.leftPercent,
+                        charging: store.deviceState.battery.isLeftCharging,
+                        placement: store.deviceState.leftPlacement
+                    )
+                    batteryCard(
+                        title: "Right",
+                        percent: store.deviceState.battery.rightPercent,
+                        charging: store.deviceState.battery.isRightCharging,
+                        placement: store.deviceState.rightPlacement
+                    )
+                    batteryCard(
+                        title: "Case",
+                        percent: store.deviceState.battery.casePercent,
+                        charging: store.deviceState.battery.isCaseCharging,
+                        placement: nil
+                    )
+                }
+
+                HStack {
+                    Text("Firmware")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(store.deviceState.firmwareVersion.value ?? "Unknown")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+
                 Button("Disconnect") {
                     store.disconnect()
                 }
@@ -149,7 +201,49 @@ struct FoundationPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 280)
+        .frame(width: 290)
+    }
+
+    @ViewBuilder
+    private func batteryCard(
+        title: String,
+        percent: TelemetryValue<Int>,
+        charging: TelemetryValue<Bool>,
+        placement: PlacementState?
+    ) -> some View {
+        VStack(spacing: 4) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 2) {
+                Text(percent.value.map { "\($0)%" } ?? "—")
+                    .font(.subheadline.weight(.semibold))
+                if charging == .known(true) {
+                    Image(systemName: "bolt.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                        .accessibilityLabel("Charging")
+                }
+            }
+            if let placement, let label = placementLabel(placement) {
+                Text(label)
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func placementLabel(_ state: PlacementState) -> String? {
+        switch state {
+        case .wearing: return "In Ear"
+        case .notWearing: return "Out"
+        case .inCase, .inClosedCase: return "In Case"
+        case .charging: return "Charging"
+        case .unknown: return nil
+        }
     }
 }
 
@@ -210,7 +304,8 @@ final class StatusBarController: NSObject {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let logger = DiagnosticsLogger()
     private lazy var bluetoothManager = BluetoothManager(logger: logger)
-    private lazy var store = AppStateStore(bluetoothManager: bluetoothManager)
+    private lazy var deviceMonitor = DeviceMonitor(bluetoothManager: bluetoothManager, logger: logger)
+    private lazy var store = AppStateStore(bluetoothManager: bluetoothManager, deviceMonitor: deviceMonitor)
     private var statusBarController: StatusBarController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
