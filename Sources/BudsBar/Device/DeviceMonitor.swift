@@ -68,6 +68,9 @@ public actor DeviceMonitor {
     }
 
     public func stop() async {
+        if currentState.findMy.isRinging, currentState.connectionState.isConnected {
+            try? await stopFindMyEarbuds()
+        }
         bluetoothStateTask?.cancel()
         bluetoothStateTask = nil
         incomingDataTask?.cancel()
@@ -180,7 +183,6 @@ public actor DeviceMonitor {
 
     // MARK: - Equalizer (Samsung Earbud DSP — Phase 6)
 
-    /// Queries the earbuds' stored EQ preset curves and 9-band custom gains (`CUSTOM_EQUALIZE_RECV`, 105).
     public func requestCustomEqualizerData() async throws {
         guard currentState.connectionState.isConnected else {
             throw TransportError.notConnected
@@ -193,8 +195,6 @@ public actor DeviceMonitor {
         }
     }
 
-    /// Sends a hardware DSP preset selection (`EQUALIZER`, 134).
-    /// Marks `lastDSPCommandAcknowledged = false` until the earbuds acknowledge via `RESP` / status update (`REQ-006`).
     public func setEqualizerPreset(
         _ preset: EqualizerPreset,
         useOneBasedWireIndex: Bool = false
@@ -210,8 +210,6 @@ public actor DeviceMonitor {
         )
     }
 
-    /// Sends 9-band custom DSP gains (`CUSTOM_EQUALIZE_SEND`, 137) and selects the `.custom` preset.
-    /// Marks `lastDSPCommandAcknowledged = false` until confirmed by earbud response (`REQ-006`).
     public func applyCustomEqualizer(
         bands: [Int],
         useOneBasedWireIndex: Bool = false
@@ -230,9 +228,132 @@ public actor DeviceMonitor {
         )
     }
 
-    /// Resets hardware DSP equalizer back to flat Normal preset.
     public func resetEqualizerToDefaults(useOneBasedWireIndex: Bool = false) async throws {
         try await setEqualizerPreset(.normal, useOneBasedWireIndex: useOneBasedWireIndex)
+    }
+
+    // MARK: - Earbud Touch Customisation (Read-Before-Write — Phase 7)
+
+    public func setTouchpadLock(_ locked: Bool) async throws {
+        guard currentState.connectionState.isConnected else {
+            throw TransportError.notConnected
+        }
+        guard currentState.touchControls.hasReadExistingSettings else {
+            throw EarbudControlError.existingSettingsNotRead
+        }
+        if currentState.touchControls.touchpadLocked == .known(locked) {
+            return
+        }
+        try await sendControlCommand(EarbudControlCommands.setTouchpadLock(locked))
+        updateTouchControls(currentState.touchControls.updating(touchpadLocked: .known(locked)))
+    }
+
+    /// Updates left earbud touch-and-hold while preserving the existing right earbud setting (`REQ-007`).
+    public func setLeftTouchHoldAction(_ action: TouchHoldAction) async throws {
+        guard currentState.connectionState.isConnected else {
+            throw TransportError.notConnected
+        }
+        guard currentState.touchControls.hasReadExistingSettings,
+              let currentRight = currentState.touchControls.rightTouchHold.value else {
+            throw EarbudControlError.existingSettingsNotRead
+        }
+        if currentState.touchControls.leftTouchHold == .known(action) {
+            return
+        }
+        try await sendControlCommand(
+            EarbudControlCommands.setTouchHoldActions(left: action, right: currentRight)
+        )
+        updateTouchControls(currentState.touchControls.updating(leftTouchHold: .known(action)))
+    }
+
+    /// Updates right earbud touch-and-hold while preserving the existing left earbud setting (`REQ-007`).
+    public func setRightTouchHoldAction(_ action: TouchHoldAction) async throws {
+        guard currentState.connectionState.isConnected else {
+            throw TransportError.notConnected
+        }
+        guard currentState.touchControls.hasReadExistingSettings,
+              let currentLeft = currentState.touchControls.leftTouchHold.value else {
+            throw EarbudControlError.existingSettingsNotRead
+        }
+        if currentState.touchControls.rightTouchHold == .known(action) {
+            return
+        }
+        try await sendControlCommand(
+            EarbudControlCommands.setTouchHoldActions(left: currentLeft, right: action)
+        )
+        updateTouchControls(currentState.touchControls.updating(rightTouchHold: .known(action)))
+    }
+
+    public func setNoiseControlCycle(
+        left: NoiseControlCycleMask,
+        right: NoiseControlCycleMask
+    ) async throws {
+        guard currentState.connectionState.isConnected else {
+            throw TransportError.notConnected
+        }
+        guard currentState.touchControls.hasReadExistingSettings else {
+            throw EarbudControlError.existingSettingsNotRead
+        }
+        if currentState.touchControls.leftNoiseCycle == .known(left),
+           currentState.touchControls.rightNoiseCycle == .known(right) {
+            return
+        }
+        try await sendControlCommand(
+            EarbudControlCommands.setNoiseControlCycle(left: left, right: right)
+        )
+        updateTouchControls(
+            currentState.touchControls.updating(
+                leftNoiseCycle: .known(left),
+                rightNoiseCycle: .known(right)
+            )
+        )
+    }
+
+    /// Restores a previously saved touch control backup profile, writing only fields that differ.
+    public func restoreSavedTouchProfile(_ profile: SavedTouchControlProfile) async throws {
+        guard currentState.connectionState.isConnected else {
+            throw TransportError.notConnected
+        }
+        guard currentState.touchControls.hasReadExistingSettings else {
+            throw EarbudControlError.existingSettingsNotRead
+        }
+        try await setTouchpadLock(profile.touchpadLocked)
+        if currentState.touchControls.leftTouchHold != .known(profile.leftTouchHold)
+            || currentState.touchControls.rightTouchHold != .known(profile.rightTouchHold) {
+            try await sendControlCommand(
+                EarbudControlCommands.setTouchHoldActions(
+                    left: profile.leftTouchHold,
+                    right: profile.rightTouchHold
+                )
+            )
+            updateTouchControls(
+                currentState.touchControls.updating(
+                    leftTouchHold: .known(profile.leftTouchHold),
+                    rightTouchHold: .known(profile.rightTouchHold)
+                )
+            )
+        }
+        try await setNoiseControlCycle(left: profile.leftNoiseCycle, right: profile.rightNoiseCycle)
+    }
+
+    // MARK: - Find My Earbuds (Phase 7)
+
+    public func startFindMyEarbuds(target: FindMyTarget) async throws {
+        try await sendControlCommand(EarbudControlCommands.startFindMyEarbuds())
+        switch target {
+        case .left:
+            try await sendControlCommand(EarbudControlCommands.muteEarbuds(leftMuted: false, rightMuted: true))
+        case .right:
+            try await sendControlCommand(EarbudControlCommands.muteEarbuds(leftMuted: true, rightMuted: false))
+        case .both:
+            try await sendControlCommand(EarbudControlCommands.muteEarbuds(leftMuted: false, rightMuted: false))
+        }
+        updateFindMy(FindMyState(isRinging: true, activeTarget: target))
+    }
+
+    public func stopFindMyEarbuds() async throws {
+        try await sendControlCommand(EarbudControlCommands.stopFindMyEarbuds())
+        updateFindMy(.idle)
     }
 
     private func sendControlCommand(_ message: SPPMessage) async throws {
@@ -264,7 +385,9 @@ public actor DeviceMonitor {
                     rightPlacement: .unknown,
                     firmwareVersion: .unknown,
                     noiseControl: .unknown,
-                    equalizer: .unknown
+                    equalizer: .unknown,
+                    touchControls: .unknown,
+                    findMy: .idle
                 )
             )
             return
@@ -279,7 +402,9 @@ public actor DeviceMonitor {
             rightPlacement: currentState.rightPlacement,
             firmwareVersion: currentState.firmwareVersion,
             noiseControl: currentState.noiseControl,
-            equalizer: currentState.equalizer
+            equalizer: currentState.equalizer,
+            touchControls: currentState.touchControls,
+            findMy: currentState.findMy
         )
         publishState(merged)
 
@@ -367,7 +492,9 @@ public actor DeviceMonitor {
             rightPlacement: decoded.rightPlacement,
             firmwareVersion: currentState.firmwareVersion,
             noiseControl: decoded.noiseControl ?? currentState.noiseControl,
-            equalizer: nextEqualizer
+            equalizer: nextEqualizer,
+            touchControls: decoded.touchControls ?? currentState.touchControls,
+            findMy: currentState.findMy
         )
         publishState(updated)
     }
@@ -391,48 +518,93 @@ public actor DeviceMonitor {
     private func applyFirmwarePayload(_ payload: Data) {
         let decodedVersion = DeviceTelemetryDecoder.decodeFirmwareVersion(payload)
         currentFirmwareInfo = firmwareService.evaluate(installedVersion: decodedVersion)
-        let updated = DeviceState(
-            model: currentState.model,
-            deviceName: currentState.deviceName,
-            connectionState: currentState.connectionState,
-            battery: currentState.battery,
-            leftPlacement: currentState.leftPlacement,
-            rightPlacement: currentState.rightPlacement,
-            firmwareVersion: decodedVersion,
-            noiseControl: currentState.noiseControl,
-            equalizer: currentState.equalizer
+        publishState(
+            DeviceState(
+                model: currentState.model,
+                deviceName: currentState.deviceName,
+                connectionState: currentState.connectionState,
+                battery: currentState.battery,
+                leftPlacement: currentState.leftPlacement,
+                rightPlacement: currentState.rightPlacement,
+                firmwareVersion: decodedVersion,
+                noiseControl: currentState.noiseControl,
+                equalizer: currentState.equalizer,
+                touchControls: currentState.touchControls,
+                findMy: currentState.findMy
+            )
         )
-        publishState(updated)
     }
 
     private func updateNoiseControl(_ noiseControl: NoiseControlSettings) {
-        let updated = DeviceState(
-            model: currentState.model,
-            deviceName: currentState.deviceName,
-            connectionState: currentState.connectionState,
-            battery: currentState.battery,
-            leftPlacement: currentState.leftPlacement,
-            rightPlacement: currentState.rightPlacement,
-            firmwareVersion: currentState.firmwareVersion,
-            noiseControl: noiseControl,
-            equalizer: currentState.equalizer
+        publishState(
+            DeviceState(
+                model: currentState.model,
+                deviceName: currentState.deviceName,
+                connectionState: currentState.connectionState,
+                battery: currentState.battery,
+                leftPlacement: currentState.leftPlacement,
+                rightPlacement: currentState.rightPlacement,
+                firmwareVersion: currentState.firmwareVersion,
+                noiseControl: noiseControl,
+                equalizer: currentState.equalizer,
+                touchControls: currentState.touchControls,
+                findMy: currentState.findMy
+            )
         )
-        publishState(updated)
     }
 
     private func updateEqualizer(_ equalizer: EqualizerState) {
-        let updated = DeviceState(
-            model: currentState.model,
-            deviceName: currentState.deviceName,
-            connectionState: currentState.connectionState,
-            battery: currentState.battery,
-            leftPlacement: currentState.leftPlacement,
-            rightPlacement: currentState.rightPlacement,
-            firmwareVersion: currentState.firmwareVersion,
-            noiseControl: currentState.noiseControl,
-            equalizer: equalizer
+        publishState(
+            DeviceState(
+                model: currentState.model,
+                deviceName: currentState.deviceName,
+                connectionState: currentState.connectionState,
+                battery: currentState.battery,
+                leftPlacement: currentState.leftPlacement,
+                rightPlacement: currentState.rightPlacement,
+                firmwareVersion: currentState.firmwareVersion,
+                noiseControl: currentState.noiseControl,
+                equalizer: equalizer,
+                touchControls: currentState.touchControls,
+                findMy: currentState.findMy
+            )
         )
-        publishState(updated)
+    }
+
+    private func updateTouchControls(_ touchControls: TouchControlSettings) {
+        publishState(
+            DeviceState(
+                model: currentState.model,
+                deviceName: currentState.deviceName,
+                connectionState: currentState.connectionState,
+                battery: currentState.battery,
+                leftPlacement: currentState.leftPlacement,
+                rightPlacement: currentState.rightPlacement,
+                firmwareVersion: currentState.firmwareVersion,
+                noiseControl: currentState.noiseControl,
+                equalizer: currentState.equalizer,
+                touchControls: touchControls,
+                findMy: currentState.findMy
+            )
+        )
+    }
+
+    private func updateFindMy(_ findMy: FindMyState) {
+        publishState(
+            DeviceState(
+                model: currentState.model,
+                deviceName: currentState.deviceName,
+                connectionState: currentState.connectionState,
+                battery: currentState.battery,
+                leftPlacement: currentState.leftPlacement,
+                rightPlacement: currentState.rightPlacement,
+                firmwareVersion: currentState.firmwareVersion,
+                noiseControl: currentState.noiseControl,
+                equalizer: currentState.equalizer,
+                touchControls: currentState.touchControls,
+                findMy: findMy
+            )
+        )
     }
 
     private func publishState(_ newState: DeviceState) {
