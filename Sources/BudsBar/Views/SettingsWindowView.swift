@@ -1,0 +1,782 @@
+import AppKit
+import SwiftUI
+
+/// Main-actor observable UI state for the Settings window (avoids SwiftUIMacros `@State` dependency on CLT-only macOS hosts).
+@MainActor
+@Observable
+final class SettingsViewState {
+    var selectedSection: SettingsSection? = .overview
+    var customBandsDraft: [Int] = CustomEqualizerProfile.flatBands
+    var newProfileName: String = ""
+    var copiedDiagnostics: Bool = false
+}
+
+/// Full 10-section native macOS Settings window (`REQ-009`).
+/// Strictly exposes controls backed by real implementations; upcoming Phase 9–10
+/// services are labeled honestly rather than rendered as non-functional toggles.
+struct SettingsWindowView: View {
+    let store: AppStateStore
+    let viewState: SettingsViewState
+
+    init(store: AppStateStore, viewState: SettingsViewState = SettingsViewState()) {
+        self.store = store
+        self.viewState = viewState
+    }
+
+    var body: some View {
+        NavigationSplitView {
+            List(
+                SettingsSection.allCases,
+                selection: Binding(
+                    get: { viewState.selectedSection },
+                    set: { viewState.selectedSection = $0 }
+                )
+            ) { section in
+                Label(section.rawValue, systemImage: section.symbolName)
+                    .tag(section)
+            }
+            .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 250)
+        } detail: {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    sectionContent(for: viewState.selectedSection ?? .overview)
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(.background)
+        }
+        .frame(minWidth: 760, minHeight: 540)
+        .preferredColorScheme(store.appearance.colorScheme.swiftUIColorScheme)
+        .onAppear {
+            store.reloadLocalStores()
+            store.refreshDiagnosticsReport()
+            if let existingBands = store.deviceState.equalizer.customBands.value {
+                viewState.customBandsDraft = existingBands
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sectionContent(for section: SettingsSection) -> some View {
+        switch section {
+        case .overview:
+            overviewSection
+        case .soundAndNoiseControl:
+            soundAndNoiseControlSection
+        case .equalizer:
+            equalizerSection
+        case .earbudControls:
+            earbudControlsSection
+        case .findMyEarbuds:
+            findMyEarbudsSection
+        case .connectionAndAutomation:
+            connectionAndAutomationSection
+        case .notifications:
+            notificationsSection
+        case .appearance:
+            appearanceSection
+        case .diagnostics:
+            diagnosticsSection
+        case .about:
+            aboutSection
+        }
+    }
+
+    // MARK: - 1. Overview
+
+    private var overviewSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            sectionHeader("Overview", subtitle: "Live hardware telemetry and connection status for Samsung Galaxy Buds3 Pro (SM-R630).")
+
+            BudsIllustrationView(
+                isConnected: store.deviceState.connectionState.isConnected,
+                isRinging: store.deviceState.findMy.isRinging
+            )
+
+            GroupBox("Device Information") {
+                VStack(spacing: 8) {
+                    infoRow("Device Name", store.deviceState.deviceName.value ?? "Unknown")
+                    Divider()
+                    infoRow("Model", store.deviceState.model.rawValue)
+                    Divider()
+                    infoRow("Connection", store.deviceState.connectionState.displayLabel)
+                    Divider()
+                    infoRow("Firmware (Read-Only)", store.deviceState.firmwareVersion.value ?? "Unknown", monospaced: true)
+                }
+                .padding(6)
+            }
+
+            GroupBox("Battery & Placement") {
+                HStack(spacing: 12) {
+                    overviewBatteryTile("Left Earbud", percent: store.deviceState.battery.leftPercent, charging: store.deviceState.battery.isLeftCharging, placement: store.deviceState.leftPlacement)
+                    overviewBatteryTile("Right Earbud", percent: store.deviceState.battery.rightPercent, charging: store.deviceState.battery.isRightCharging, placement: store.deviceState.rightPlacement)
+                    overviewBatteryTile("Charging Case", percent: store.deviceState.battery.casePercent, charging: store.deviceState.battery.isCaseCharging, placement: nil)
+                }
+                .padding(6)
+            }
+
+            HStack(spacing: 10) {
+                Button("Refresh Paired Devices") {
+                    store.refreshPairedDevices()
+                }
+                if store.deviceState.connectionState.isConnected {
+                    Button("Reconnect") { store.reconnectLastDevice() }
+                    Button("Disconnect") { store.disconnect() }
+                }
+            }
+        }
+    }
+
+    // MARK: - 2. Sound & Noise Control
+
+    private var soundAndNoiseControlSection: some View {
+        let connected = store.deviceState.connectionState.isConnected
+        let nc = store.deviceState.noiseControl
+
+        return VStack(alignment: .leading, spacing: 16) {
+            sectionHeader("Sound & Noise Control", subtitle: "Hardware listening modes, ANC strength, Ambient customization, and Conversation Awareness.")
+
+            if !connected {
+                disconnectedBanner("Connect your Galaxy Buds3 Pro to adjust noise control settings.")
+            }
+
+            GroupBox("Listening Mode") {
+                HStack(spacing: 8) {
+                    ForEach(NoiseControlMode.pickerOrder) { mode in
+                        let selected = nc.mode == .known(mode)
+                        Button {
+                            store.setNoiseControlMode(mode)
+                        } label: {
+                            Label(mode.displayName, systemImage: mode.symbolName)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(selected ? .accentColor : nil)
+                        .disabled(!connected)
+                    }
+                }
+                .padding(6)
+            }
+
+            GroupBox("ANC & Ambient Levels") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("ANC Strength (\(nc.ancLevel.value.map { "\($0 + 1)/5" } ?? "Unknown"))")
+                        Spacer()
+                        Picker("ANC Strength", selection: Binding(
+                            get: { nc.ancLevel.value ?? 0 },
+                            set: { store.setAncLevel($0) }
+                        )) {
+                            ForEach(0...4, id: \.self) { step in
+                                Text("\(step + 1)").tag(step)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 220)
+                        .disabled(!connected)
+                    }
+
+                    Divider()
+
+                    HStack {
+                        Text("Ambient Volume (\(nc.ambientVolume.value.map { "\($0 + 1)/3" } ?? "Unknown"))")
+                        Spacer()
+                        Picker("Ambient Volume", selection: Binding(
+                            get: { nc.ambientVolume.value ?? 0 },
+                            set: { store.setAmbientVolume($0) }
+                        )) {
+                            ForEach(0...2, id: \.self) { step in
+                                Text("\(step + 1)").tag(step)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 160)
+                        .disabled(!connected)
+                    }
+
+                    Toggle("Extra-High Ambient Sound", isOn: Binding(
+                        get: { nc.extraHighAmbient == .known(true) },
+                        set: { store.setExtraHighAmbient($0) }
+                    ))
+                    .disabled(!connected)
+                }
+                .padding(6)
+            }
+
+            GroupBox("Conversation Awareness & Calls") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Voice Detect (Conversation Awareness)", isOn: Binding(
+                        get: { nc.detectConversations == .known(true) },
+                        set: { store.setDetectConversations($0) }
+                    ))
+                    .disabled(!connected)
+
+                    HStack {
+                        Text("Conversation Timeout")
+                        Spacer()
+                        Picker("Conversation Timeout", selection: Binding(
+                            get: { nc.detectConversationsDuration.value ?? .seconds10 },
+                            set: { store.setDetectConversationsDuration($0) }
+                        )) {
+                            ForEach(ConversationDetectDuration.allCases) { duration in
+                                Text(duration.displayName).tag(duration)
+                            }
+                        }
+                        .frame(width: 160)
+                        .disabled(!connected)
+                    }
+
+                    Divider()
+
+                    Toggle("Noise Controls with One Earbud", isOn: Binding(
+                        get: { nc.noiseControlsWithOneEarbud == .known(true) },
+                        set: { store.setNoiseControlsWithOneEarbud($0) }
+                    ))
+                    .disabled(!connected)
+
+                    Toggle("Sidetone (Own Voice During Calls)", isOn: Binding(
+                        get: { nc.sidetone == .known(true) },
+                        set: { store.setSidetone($0) }
+                    ))
+                    .disabled(!connected)
+
+                    Toggle("Ambient Sound During Calls", isOn: Binding(
+                        get: { nc.ambientDuringCalls == .known(true) },
+                        set: { store.setAmbientDuringCalls($0) }
+                    ))
+                    .disabled(!connected)
+                }
+                .padding(6)
+            }
+        }
+    }
+
+    // MARK: - 3. Equalizer
+
+    private var equalizerSection: some View {
+        let connected = store.deviceState.connectionState.isConnected
+        let eq = store.deviceState.equalizer
+
+        return VStack(alignment: .leading, spacing: 16) {
+            sectionHeader(
+                "Equalizer",
+                subtitle: "Hardware \(eq.engineKind.rawValue) presets and 9-band custom DSP curve. Distinct from macOS system-wide software EQ."
+            )
+
+            if !connected {
+                disconnectedBanner("Connect your Galaxy Buds3 Pro to apply Earbud DSP equalizer settings. Saved custom profiles remain editable below.")
+            }
+
+            GroupBox("Samsung Earbud DSP Presets") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Active Preset: \(eq.activePreset.value?.displayName ?? "Unknown")")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Text(eq.lastDSPCommandAcknowledged ? "Earbud DSP Confirmed" : "Awaiting Earbud Acknowledgement")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 115), spacing: 8)], spacing: 8) {
+                        ForEach(EqualizerPreset.builtInPresets) { preset in
+                            let selected = eq.activePreset == .known(preset)
+                            Button {
+                                store.setEqualizerPreset(preset)
+                            } label: {
+                                Label(preset.displayName, systemImage: preset.symbolName)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(selected ? .accentColor : nil)
+                            .disabled(!connected)
+                        }
+                    }
+
+                    HStack {
+                        Button("Read Earbud EQ") {
+                            store.requestCustomEqualizerData()
+                        }
+                        .disabled(!connected)
+
+                        Button("Reset to Normal") {
+                            viewState.customBandsDraft = CustomEqualizerProfile.flatBands
+                            store.resetEqualizerToDefaults()
+                        }
+                        .disabled(!connected)
+                    }
+                }
+                .padding(6)
+            }
+
+            GroupBox("9-Band Graphical Custom EQ (Earbud DSP)") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .bottom, spacing: 10) {
+                        ForEach(0..<CustomEqualizerProfile.bandCount, id: \.self) { index in
+                            VStack(spacing: 4) {
+                                Text("\(viewState.customBandsDraft[index]) dB")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(viewState.customBandsDraft[index]) },
+                                        set: { viewState.customBandsDraft[index] = Int($0.rounded()) }
+                                    ),
+                                    in: -10...10,
+                                    step: 1
+                                )
+                                .frame(width: 52)
+                                Text(CustomEqualizerProfile.bandFrequencyLabels[index])
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("Apply 9-Band Custom EQ") {
+                            store.applyCustomEqualizer(bands: viewState.customBandsDraft)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!connected)
+
+                        Button("Flatten Sliders") {
+                            viewState.customBandsDraft = CustomEqualizerProfile.flatBands
+                        }
+                    }
+
+                    Divider()
+
+                    HStack(spacing: 8) {
+                        TextField(
+                            "Profile name (e.g., Studio Vocal)",
+                            text: Binding(
+                                get: { viewState.newProfileName },
+                                set: { viewState.newProfileName = $0 }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        Button("Save Profile") {
+                            let trimmed = viewState.newProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { return }
+                            store.saveCustomEQProfile(name: trimmed, bands: viewState.customBandsDraft)
+                            viewState.newProfileName = ""
+                        }
+                        .disabled(viewState.newProfileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if !store.savedEQProfiles.isEmpty {
+                        ForEach(store.savedEQProfiles) { profile in
+                            HStack {
+                                Text(profile.name)
+                                    .font(.subheadline)
+                                Spacer()
+                                Button("Load") {
+                                    viewState.customBandsDraft = profile.bands
+                                    if connected {
+                                        store.applyCustomEqualizer(bands: profile.bands)
+                                    }
+                                }
+                                .controlSize(.small)
+                                Button("Delete", role: .destructive) {
+                                    store.deleteCustomEQProfile(id: profile.id)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                .padding(6)
+            }
+        }
+    }
+
+    // MARK: - 4. Earbud Controls
+
+    private var earbudControlsSection: some View {
+        let connected = store.deviceState.connectionState.isConnected
+        let touch = store.deviceState.touchControls
+        let readyToEdit = connected && touch.hasReadExistingSettings
+
+        return VStack(alignment: .leading, spacing: 16) {
+            sectionHeader("Earbud Controls", subtitle: "Read-before-write touch-and-hold actions, touchpad lock, and backup/restore.")
+
+            if !connected {
+                disconnectedBanner("Connect your Galaxy Buds3 Pro to read and customize earbud controls.")
+            } else if !touch.hasReadExistingSettings {
+                disconnectedBanner("Waiting for existing earbud settings (EXTENDED_STATUS_UPDATED) before enabling edits so current settings are never overwritten.")
+            }
+
+            GroupBox("Touch & Pinch Customisation") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("Lock Touch Controls", isOn: Binding(
+                        get: { touch.touchpadLocked == .known(true) },
+                        set: { store.setTouchpadLock($0) }
+                    ))
+                    .disabled(!readyToEdit)
+
+                    Divider()
+
+                    HStack {
+                        Text("Left Earbud Touch & Hold")
+                        Spacer()
+                        Picker("Left Touch & Hold", selection: Binding(
+                            get: { touch.leftTouchHold.value ?? .noiseControl },
+                            set: { store.setLeftTouchHoldAction($0) }
+                        )) {
+                            ForEach(TouchHoldAction.allCases) { action in
+                                Text(action.displayName).tag(action)
+                            }
+                        }
+                        .frame(width: 190)
+                        .disabled(!readyToEdit)
+                    }
+
+                    HStack {
+                        Text("Right Earbud Touch & Hold")
+                        Spacer()
+                        Picker("Right Touch & Hold", selection: Binding(
+                            get: { touch.rightTouchHold.value ?? .noiseControl },
+                            set: { store.setRightTouchHoldAction($0) }
+                        )) {
+                            ForEach(TouchHoldAction.allCases) { action in
+                                Text(action.displayName).tag(action)
+                            }
+                        }
+                        .frame(width: 190)
+                        .disabled(!readyToEdit)
+                    }
+                }
+                .padding(6)
+            }
+
+            GroupBox("Backup & Restore") {
+                HStack(spacing: 10) {
+                    Button("Save Current Settings Backup") {
+                        store.saveTouchControlBackup()
+                    }
+                    .disabled(!readyToEdit)
+
+                    Button("Restore Saved Backup") {
+                        store.restoreTouchControlBackup()
+                    }
+                    .disabled(!readyToEdit || store.savedTouchBackup == nil)
+
+                    Spacer()
+
+                    if let backup = store.savedTouchBackup {
+                        Text("Saved \(backup.savedAt.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(6)
+            }
+        }
+    }
+
+    // MARK: - 5. Find My Earbuds
+
+    private var findMyEarbudsSection: some View {
+        let connected = store.deviceState.connectionState.isConnected
+        let findMy = store.deviceState.findMy
+
+        return VStack(alignment: .leading, spacing: 16) {
+            sectionHeader("Find My Earbuds", subtitle: "Emit an audible tone on your left, right, or both earbuds.")
+
+            Label(findMy.availabilityWarning, systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+
+            GroupBox("Ringing Controls") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        Button("Ring Left") {
+                            store.startFindMyEarbuds(target: .left)
+                        }
+                        .disabled(!connected)
+
+                        Button("Ring Right") {
+                            store.startFindMyEarbuds(target: .right)
+                        }
+                        .disabled(!connected)
+
+                        Button("Ring Both") {
+                            store.startFindMyEarbuds(target: .both)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!connected)
+
+                        Button("Stop Ringing") {
+                            store.stopFindMyEarbuds()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.orange)
+                        .disabled(!connected || !findMy.isRinging)
+                    }
+
+                    if findMy.isRinging {
+                        Label(
+                            "Active: Ringing \(findMy.activeTarget?.rawValue ?? "Earbuds")",
+                            systemImage: "speaker.wave.3.fill"
+                        )
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.orange)
+                    }
+                }
+                .padding(6)
+            }
+        }
+    }
+
+    // MARK: - 6. Connection & Automation
+
+    private var connectionAndAutomationSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            sectionHeader("Connection & Automation", subtitle: "Bluetooth permissions, paired Galaxy Buds3 Pro discovery, and connection controls.")
+
+            GroupBox("Bluetooth Status") {
+                VStack(spacing: 8) {
+                    infoRow("Permission Status", store.permissionStatus.displayLabel)
+                    Divider()
+                    infoRow("Paired SM-R630 Devices", "\(store.pairedDevices.count)")
+                }
+                .padding(6)
+            }
+
+            GroupBox("Paired Galaxy Buds3 Pro") {
+                VStack(alignment: .leading, spacing: 8) {
+                    if store.pairedDevices.isEmpty {
+                        Text("No paired Galaxy Buds3 Pro (SM-R630) found.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(store.pairedDevices) { device in
+                            HStack {
+                                Text(device.name)
+                                Spacer()
+                                Button("Connect") {
+                                    store.connect(to: device)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    Button("Refresh Paired Devices") {
+                        store.refreshPairedDevices()
+                    }
+                    .controlSize(.small)
+                }
+                .padding(6)
+            }
+
+            GroupBox("Automation & Local History") {
+                Text("Launch at login (SMAppService), configurable retry limits, and optional local battery history controls will be enabled here in Phase 10 once their persistence backend is implemented.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+            }
+        }
+    }
+
+    // MARK: - 7. Notifications
+
+    private var notificationsSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            sectionHeader("Notifications & Announcements", subtitle: "Native macOS notifications and spoken connection announcements.")
+
+            GroupBox("Connection Announcer") {
+                Text("System notifications (UserNotifications), spoken announcements (AVSpeechSynthesizer), quiet hours, low-battery warnings, and active-call suppression will be enabled here in Phase 9 once the announcer backend is implemented.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+            }
+        }
+    }
+
+    // MARK: - 8. Appearance
+
+    private var appearanceSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            sectionHeader("Appearance", subtitle: "Customize the macOS menu bar indicator and window color scheme.")
+
+            GroupBox("Menu Bar") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("Battery Display")
+                        Spacer()
+                        Picker("Battery Display", selection: Binding(
+                            get: { store.appearance.menuBarBatteryStyle },
+                            set: { store.updateAppearance(menuBarBatteryStyle: $0) }
+                        )) {
+                            ForEach(MenuBarBatteryStyle.allCases) { style in
+                                Text(style.rawValue).tag(style)
+                            }
+                        }
+                        .frame(width: 190)
+                    }
+
+                    Toggle("Show Disconnected Case Indicator Icon", isOn: Binding(
+                        get: { store.appearance.showConnectionIndicator },
+                        set: { store.updateAppearance(showConnectionIndicator: $0) }
+                    ))
+                }
+                .padding(6)
+            }
+
+            GroupBox("Theme") {
+                HStack {
+                    Text("Color Scheme")
+                    Spacer()
+                    Picker("Color Scheme", selection: Binding(
+                        get: { store.appearance.colorScheme },
+                        set: { store.updateAppearance(colorScheme: $0) }
+                    )) {
+                        ForEach(AppColorSchemePreference.allCases) { scheme in
+                            Text(scheme.rawValue).tag(scheme)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 220)
+                }
+                .padding(6)
+            }
+        }
+    }
+
+    // MARK: - 9. Diagnostics
+
+    private var diagnosticsSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            sectionHeader("Diagnostics", subtitle: "Bounded, MAC-redacted diagnostic log for troubleshooting.")
+
+            HStack(spacing: 10) {
+                Button("Refresh Logs") {
+                    store.refreshDiagnosticsReport()
+                }
+                Button(viewState.copiedDiagnostics ? "Copied!" : "Copy Redacted Log") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(store.diagnosticsReport, forType: .string)
+                    viewState.copiedDiagnostics = true
+                }
+                Button("Clear Logs", role: .destructive) {
+                    store.clearDiagnosticsLogs()
+                    viewState.copiedDiagnostics = false
+                }
+            }
+
+            GroupBox("Redacted Log Output") {
+                ScrollView {
+                    Text(store.diagnosticsReport.isEmpty ? "No diagnostic entries recorded yet." : store.diagnosticsReport)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                }
+                .frame(height: 260)
+            }
+        }
+    }
+
+    // MARK: - 10. About
+
+    private var aboutSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            sectionHeader("About BudsBar", subtitle: "Native macOS menu bar companion for Samsung Galaxy Buds3 Pro (SM-R630).")
+
+            GroupBox {
+                VStack(alignment: .leading, spacing: 8) {
+                    infoRow("Version", "0.8.0 (Phase 8 Build)")
+                    Divider()
+                    infoRow("Target Hardware", "Samsung Galaxy Buds3 Pro (SM-R630)")
+                    Divider()
+                    infoRow("Licence", "MIT License — Copyright © 2026 Dulan Nimnaka")
+                    Divider()
+                    infoRow("Dependencies", "Zero third-party runtime dependencies")
+                }
+                .padding(6)
+            }
+
+            Text("Disclaimer: BudsBar is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Samsung Electronics. \"Galaxy Buds\" is a trademark of Samsung Electronics.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Shared Helpers
+
+    private func sectionHeader(_ title: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.title2.weight(.semibold))
+            Text(subtitle)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func disconnectedBanner(_ text: String) -> some View {
+        Label(text, systemImage: "info.circle")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func infoRow(_ label: String, _ value: String, monospaced: Bool = false) -> some View {
+        HStack {
+            Text(label)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(monospaced ? .body.monospaced() : .body)
+        }
+    }
+
+    private func overviewBatteryTile(
+        _ title: String,
+        percent: TelemetryValue<Int>,
+        charging: TelemetryValue<Bool>,
+        placement: PlacementState?
+    ) -> some View {
+        VStack(spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Text(percent.value.map { "\($0)%" } ?? "—")
+                    .font(.title3.weight(.semibold))
+                if charging == .known(true) {
+                    Image(systemName: "bolt.fill")
+                        .foregroundStyle(.green)
+                        .accessibilityLabel("Charging")
+                }
+            }
+            if let placement {
+                Text(placementDisplayName(placement))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func placementDisplayName(_ state: PlacementState) -> String {
+        switch state {
+        case .wearing: return "In Ear"
+        case .notWearing: return "Out of Ear"
+        case .inCase: return "In Case"
+        case .inClosedCase: return "In Closed Case"
+        case .charging: return "Charging"
+        case .unknown: return "Unknown"
+        }
+    }
+}
