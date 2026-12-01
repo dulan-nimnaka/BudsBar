@@ -7,6 +7,8 @@ import SwiftUI
 final class SettingsViewState {
     var selectedSection: SettingsSection? = .overview
     var customBandsDraft: [Int] = CustomEqualizerProfile.flatBands
+    var liveCustomEQEnabled: Bool = true
+    var isEditingCustomEQ: Bool = false
     var newProfileName: String = ""
     var copiedDiagnostics: Bool = false
 }
@@ -53,6 +55,21 @@ struct SettingsWindowView: View {
             if let existingBands = store.deviceState.equalizer.customBands.value {
                 viewState.customBandsDraft = existingBands
             }
+        }
+        .onChange(of: viewState.selectedSection) { _, newSection in
+            if newSection == .diagnostics {
+                viewState.copiedDiagnostics = false
+                store.refreshDiagnosticsReport()
+            }
+        }
+        .onChange(of: store.deviceState.equalizer.customBands) { _, updatedBands in
+            guard !viewState.isEditingCustomEQ,
+                  case .known(let bands) = updatedBands,
+                  bands != store.lastDispatchedCustomBands,
+                  bands != viewState.customBandsDraft else {
+                return
+            }
+            viewState.customBandsDraft = bands
         }
     }
 
@@ -311,24 +328,62 @@ struct SettingsWindowView: View {
 
             GroupBox("9-Band Graphical Custom EQ (Earbud DSP)") {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .bottom, spacing: 10) {
+                    HStack {
+                        Toggle(
+                            "Live Apply While Adjusting",
+                            isOn: Binding(
+                                get: { viewState.liveCustomEQEnabled },
+                                set: { viewState.liveCustomEQEnabled = $0 }
+                            )
+                        )
+                        Spacer()
+                        Text(
+                            viewState.liveCustomEQEnabled
+                                ? "Adjustments sync automatically"
+                                : "Click Apply to send changes"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    VStack(spacing: 8) {
                         ForEach(0..<CustomEqualizerProfile.bandCount, id: \.self) { index in
-                            VStack(spacing: 4) {
-                                Text("\(viewState.customBandsDraft[index]) dB")
-                                    .font(.caption2.monospacedDigit())
+                            HStack(spacing: 12) {
+                                Text(CustomEqualizerProfile.bandFrequencyLabels[index])
+                                    .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
+                                    .frame(width: 52, alignment: .leading)
+
                                 Slider(
                                     value: Binding(
                                         get: { Double(viewState.customBandsDraft[index]) },
-                                        set: { viewState.customBandsDraft[index] = Int($0.rounded()) }
+                                        set: { newValue in
+                                            let rounded = Int(newValue.rounded())
+                                            guard viewState.customBandsDraft[index] != rounded else { return }
+                                            viewState.customBandsDraft[index] = rounded
+                                            if connected && viewState.liveCustomEQEnabled {
+                                                store.scheduleLiveCustomEqualizer(bands: viewState.customBandsDraft)
+                                            }
+                                        }
                                     ),
                                     in: -10...10,
-                                    step: 1
+                                    step: 1,
+                                    onEditingChanged: { editing in
+                                        viewState.isEditingCustomEQ = editing
+                                        if !editing && connected && viewState.liveCustomEQEnabled {
+                                            store.scheduleLiveCustomEqualizer(
+                                                bands: viewState.customBandsDraft,
+                                                flushImmediately: true
+                                            )
+                                        }
+                                    }
                                 )
-                                .frame(width: 52)
-                                Text(CustomEqualizerProfile.bandFrequencyLabels[index])
-                                    .font(.system(size: 9))
+                                .accessibilityLabel("\(CustomEqualizerProfile.bandFrequencyLabels[index]) band gain")
+
+                                Text(formatDecibels(viewState.customBandsDraft[index]))
+                                    .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
+                                    .frame(width: 48, alignment: .trailing)
                             }
                         }
                     }
@@ -342,6 +397,12 @@ struct SettingsWindowView: View {
 
                         Button("Flatten Sliders") {
                             viewState.customBandsDraft = CustomEqualizerProfile.flatBands
+                            if connected && viewState.liveCustomEQEnabled {
+                                store.scheduleLiveCustomEqualizer(
+                                    bands: viewState.customBandsDraft,
+                                    flushImmediately: true
+                                )
+                            }
                         }
                     }
 
@@ -954,14 +1015,16 @@ struct SettingsWindowView: View {
                     viewState.copiedDiagnostics = false
                 }
                 Button(viewState.copiedDiagnostics ? "Copied!" : "Copy Redacted Support Report") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(store.diagnosticsReport, forType: .string)
+                    store.copyDiagnosticsReport()
                     viewState.copiedDiagnostics = true
                 }
                 Button("Clear Logs", role: .destructive) {
                     store.clearDiagnosticsLogs()
                     viewState.copiedDiagnostics = false
                 }
+            }
+            .onAppear {
+                store.refreshDiagnosticsReport()
             }
 
             GroupBox("Redacted Support Report & Logs") {
@@ -1073,5 +1136,9 @@ struct SettingsWindowView: View {
         case .charging: return "Charging"
         case .unknown: return "Unknown"
         }
+    }
+
+    private func formatDecibels(_ value: Int) -> String {
+        value > 0 ? "+\(value) dB" : "\(value) dB"
     }
 }

@@ -101,7 +101,7 @@ public actor BluetoothManager {
         }
 
         let previousState = currentState.connectionState
-        if !previousState.isConnected {
+        if previousState == .disconnected {
             updateConnectionState(.discovering)
         }
 
@@ -109,7 +109,7 @@ public actor BluetoothManager {
         pairedBuds = devices
         await logger.log(.info, category: "Bluetooth", "Found \(devices.count) paired Galaxy Buds3 Pro device(s)")
 
-        if !previousState.isConnected {
+        if previousState == .disconnected {
             updateConnectionState(.disconnected)
         }
         return devices
@@ -187,6 +187,9 @@ public actor BluetoothManager {
     private func handleTransportEvent(_ event: TransportEvent) async {
         switch event {
         case .stateChanged(let newState):
+            if newState.isConnected {
+                await connection.markConnected()
+            }
             updateConnectionState(newState)
         case .receivedData(let data):
             incomingDataContinuation?.yield(data)

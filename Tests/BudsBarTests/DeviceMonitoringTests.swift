@@ -181,4 +181,66 @@ struct DeviceMonitoringTests {
         await monitor.stop()
         await btManager.stop()
     }
+
+    @Test("Firmware decoder rejects +EB debug tags and DeviceMonitor queries version after MANAGER_INFO response")
+    func firmwareDebugTagFilteringAndHandshakeSequencing() async throws {
+        // Leading `+EB0001` debug header inside id=71 must not be treated as firmware version.
+        let debugHeaderOnly = Data("+EB0001\0\0debug".utf8)
+        #expect(DeviceTelemetryDecoder.decodeFirmwareVersion(debugHeaderOnly) == .unknown)
+        #expect(DeviceTelemetryDecoder.decodeFirmwareVersion(debugHeaderOnly, requireModelPrefix: true) == .unknown)
+
+        // Embedded `R630...` build string inside unsolicited info payload IS extracted safely.
+        let embeddedBuild = Data("+EB0001\0\0R630XXU0AYB3\0extra".utf8)
+        #expect(DeviceTelemetryDecoder.decodeFirmwareVersion(embeddedBuild, requireModelPrefix: true) == .known("R630XXU0AYB3"))
+
+        let transport = MockBluetoothTransport()
+        let buds = DiscoveredBluetoothDevice(
+            name: "Galaxy Buds3 Pro",
+            address: "AA:BB:CC:DD:EE:FF",
+            model: .galaxyBuds3Pro,
+            isConnected: false
+        )
+        let btManager = BluetoothManager(
+            discovery: MockDeviceDiscovery(status: .authorized, devices: [buds]),
+            transport: transport,
+            logger: DiagnosticsLogger(),
+            connectionPolicy: ConnectionPolicy(attemptTimeout: .milliseconds(80), maxRetryAttempts: 0, retryBaseDelay: .milliseconds(10))
+        )
+        let monitor = DeviceMonitor(
+            bluetoothManager: btManager,
+            logger: DiagnosticsLogger(),
+            commandTimeout: .milliseconds(80)
+        )
+
+        await monitor.start()
+        try await btManager.connect(to: buds)
+        try await Task.sleep(for: .milliseconds(25))
+
+        // Immediately after connect, only MANAGER_INFO (136) should be transmitted before its response arrives.
+        var parser = SPPMessageParser()
+        var initialIds: [UInt8] = []
+        for chunk in await transport.sentPayloads {
+            initialIds.append(contentsOf: parser.append(chunk).messages.map(\.messageId))
+        }
+        #expect(initialIds == [SamsungMessageID.managerInfo.rawValue])
+
+        // Delivering MANAGER_INFO response triggers firmware queries (99, 36, 40).
+        let handshakeResp = try SPPMessageEncoder.encode(
+            SPPMessage(messageId: SamsungMessageID.managerInfo.rawValue, type: .response, payload: Data([0]))
+        )
+        await transport.simulateIncomingData(handshakeResp)
+        try await Task.sleep(for: .milliseconds(40))
+
+        var allParser = SPPMessageParser()
+        var allIds: [UInt8] = []
+        for chunk in await transport.sentPayloads {
+            allIds.append(contentsOf: allParser.append(chunk).messages.map(\.messageId))
+        }
+        #expect(allIds.contains(SamsungMessageID.versionInfo.rawValue))
+        #expect(allIds.contains(SamsungMessageID.debugGetVersion.rawValue))
+        #expect(allIds.contains(SamsungMessageID.debugBuildInfo.rawValue))
+
+        await monitor.stop()
+        await btManager.stop()
+    }
 }
