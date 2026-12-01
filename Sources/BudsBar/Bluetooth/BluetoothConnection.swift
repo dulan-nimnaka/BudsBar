@@ -24,7 +24,7 @@ public struct ConnectionPolicy: Sendable, Equatable {
 public actor BluetoothConnection {
     private let transport: any RFCOMMTransportProtocol
     private let logger: DiagnosticsLogger
-    private let policy: ConnectionPolicy
+    private var policy: ConnectionPolicy
 
     private var activeGeneration: UInt64 = 0
     private var activeConnectTask: Task<Void, Error>?
@@ -42,6 +42,10 @@ public actor BluetoothConnection {
         self.transport = transport
         self.logger = logger
         self.policy = policy
+    }
+
+    public func updatePolicy(_ newPolicy: ConnectionPolicy) {
+        policy = newPolicy
     }
 
     public func isConnected() -> Bool {
