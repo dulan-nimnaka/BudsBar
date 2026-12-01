@@ -14,6 +14,7 @@ public actor DeviceMonitor {
     private var parser = SPPMessageParser()
     private var currentState: DeviceState = .initial
     private var currentFirmwareInfo: FirmwareInfo = .unknown
+    private var securityMetrics: ProtocolSecurityMetrics = .zero
     private var stateContinuation: AsyncStream<DeviceState>.Continuation?
     private var bluetoothStateTask: Task<Void, Never>?
     private var incomingDataTask: Task<Void, Never>?
@@ -88,6 +89,10 @@ public actor DeviceMonitor {
 
     public func snapshotFirmwareInfo() -> FirmwareInfo {
         currentFirmwareInfo
+    }
+
+    public func snapshotSecurityMetrics() -> ProtocolSecurityMetrics {
+        securityMetrics
     }
 
     /// Requests read-only firmware build information (`DEBUG_BUILD_INFO`, MsgID 40).
@@ -360,7 +365,17 @@ public actor DeviceMonitor {
         guard currentState.connectionState.isConnected else {
             throw TransportError.notConnected
         }
-        _ = try await commandQueue.enqueue(message)
+        do {
+            _ = try await commandQueue.enqueue(message)
+        } catch let error as SPPProtocolError {
+            switch error {
+            case .fotaCommandBlocked, .unsupportedOutgoingMessageId, .payloadTooLarge:
+                securityMetrics.blockedOutgoingCommands += 1
+            default:
+                break
+            }
+            throw error
+        }
     }
 
     // MARK: - Transport & Protocol Handling
@@ -420,10 +435,21 @@ public actor DeviceMonitor {
         let parsed = parser.append(chunk)
 
         for error in parsed.errors {
+            switch error {
+            case .crcMismatch:
+                securityMetrics.crcErrors += 1
+            case .invalidHeaderSize, .invalidEOM:
+                securityMetrics.framingErrors += 1
+            case .bufferOverflow:
+                securityMetrics.bufferOverflows += 1
+            default:
+                break
+            }
             await logger.log(.warning, category: "Protocol", "SPP parse error: \(error)")
         }
 
         for message in parsed.messages {
+            securityMetrics.framesReceived += 1
             await commandQueue.handleIncoming(message)
             await handleParsedMessage(message)
         }
@@ -439,6 +465,7 @@ public actor DeviceMonitor {
             if let decoded = DeviceTelemetryDecoder.decodeStatusUpdated(message.payload) {
                 applyStatusTelemetry(decoded)
             } else {
+                securityMetrics.malformedPayloads += 1
                 await logger.log(.warning, category: "Device", "Ignored malformed STATUS_UPDATED payload (\(message.payload.count)B)")
             }
 
@@ -446,6 +473,7 @@ public actor DeviceMonitor {
             if let decoded = DeviceTelemetryDecoder.decodeExtendedStatusUpdated(message.payload) {
                 applyStatusTelemetry(decoded)
             } else {
+                securityMetrics.malformedPayloads += 1
                 await logger.log(.warning, category: "Device", "Ignored malformed EXTENDED_STATUS_UPDATED payload (\(message.payload.count)B)")
             }
 
@@ -453,6 +481,7 @@ public actor DeviceMonitor {
             if let mode = DeviceTelemetryDecoder.decodeNoiseControlsUpdate(message.payload) {
                 updateNoiseControl(currentState.noiseControl.updating(mode: .known(mode)))
             } else {
+                securityMetrics.malformedPayloads += 1
                 await logger.log(.warning, category: "Device", "Ignored malformed NOISE_CONTROLS_UPDATE payload (\(message.payload.count)B)")
             }
 
@@ -501,6 +530,7 @@ public actor DeviceMonitor {
 
     private func applyCustomEqualizerPayload(_ payload: Data) {
         guard let decoded = DeviceTelemetryDecoder.decodeCustomEqualizerData(payload) else {
+            securityMetrics.malformedPayloads += 1
             Task { [logger] in
                 await logger.log(.warning, category: "Device", "Ignored malformed CUSTOM_EQUALIZE_RECV payload (\(payload.count)B)")
             }
