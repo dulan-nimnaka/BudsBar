@@ -8,10 +8,13 @@ actor MockBluetoothTransport: RFCOMMTransportProtocol {
     nonisolated let events: AsyncStream<TransportEvent>
 
     private(set) var isConnected: Bool = false
+    private(set) var connectCallCount: Int = 0
+    private(set) var disconnectCallCount: Int = 0
     private(set) var lastConnectedAddress: String?
     private(set) var lastRequestedUUIDs: [String] = []
     private(set) var sentPayloads: [Data] = []
-    private var nextConnectError: TransportError?
+    private var queuedConnectErrors: [TransportError] = []
+    private var connectDelay: Duration = .zero
 
     init() {
         var capturedContinuation: AsyncStream<TransportEvent>.Continuation?
@@ -22,15 +25,32 @@ actor MockBluetoothTransport: RFCOMMTransportProtocol {
     }
 
     func setNextConnectError(_ error: TransportError?) {
-        nextConnectError = error
+        if let error {
+            queuedConnectErrors = [error]
+        } else {
+            queuedConnectErrors = []
+        }
+    }
+
+    func queueConnectErrors(_ errors: [TransportError]) {
+        queuedConnectErrors = errors
+    }
+
+    func setConnectDelay(_ delay: Duration) {
+        connectDelay = delay
     }
 
     func connect(deviceAddress: String, serviceUUIDs: [String]) async throws {
+        connectCallCount += 1
         lastConnectedAddress = deviceAddress
         lastRequestedUUIDs = serviceUUIDs
 
-        if let error = nextConnectError {
-            nextConnectError = nil
+        if connectDelay > .zero {
+            try await Task.sleep(for: connectDelay)
+        }
+
+        if !queuedConnectErrors.isEmpty {
+            let error = queuedConnectErrors.removeFirst()
             continuation?.yield(.stateChanged(.failed(reason: "\(error)")))
             throw error
         }
@@ -40,6 +60,7 @@ actor MockBluetoothTransport: RFCOMMTransportProtocol {
     }
 
     func disconnect() async {
+        disconnectCallCount += 1
         isConnected = false
         continuation?.yield(.disconnected(reason: nil))
         continuation?.yield(.stateChanged(.disconnected))
