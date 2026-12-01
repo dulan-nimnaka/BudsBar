@@ -601,6 +601,7 @@ final class StatusBarController: NSObject {
         } else {
             store.refreshPairedDevices()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
     }
@@ -653,6 +654,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         settingsController.close()
         statusBarController?.teardown()
@@ -664,13 +669,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Pure AppKit `@main` entry point for the menu bar (`LSUIElement`) app.
+/// Avoids SwiftUI's `Settings { EmptyView() }` scene, which macOS automatically opens
+/// as an empty "BudsBar Settings" window when activating an app with no visible windows.
+@MainActor
 @main
-struct BudsBarApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+enum BudsBarEntryPoint {
+    private static var retainedDelegate: AppDelegate?
 
-    var body: some Scene {
-        Settings {
-            EmptyView()
-        }
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        retainedDelegate = delegate
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        app.run()
     }
 }

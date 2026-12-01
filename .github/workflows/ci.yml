@@ -1,0 +1,38 @@
+name: BudsBar CI
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    branches: [develop, main]
+
+jobs:
+  build-test-package:
+    name: Build, Test & Package (macOS Apple Silicon)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift toolchain
+        run: |
+          swift --version
+          uname -m
+
+      - name: Run Debug build
+        run: ./Scripts/build.sh debug arm64
+
+      - name: Run Swift 6 automated test suite
+        run: ./Scripts/test.sh
+
+      - name: Static security scan (zero network / shell APIs)
+        run: |
+          if grep -rnE 'URLSession|NWConnection|CFReadStream|CFWriteStream|Process\(|NSTask|dlopen|NSAppleScript|popen\(|eval\(' Sources/BudsBar/; then
+            echo "ERROR: Prohibited network or subprocess API detected in Sources/BudsBar/"
+            exit 1
+          fi
+          echo "Security scan clean."
+
+      - name: Package ad-hoc BudsBar.app bundle
+        run: ./Scripts/package-app.sh arm64
