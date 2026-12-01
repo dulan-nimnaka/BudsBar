@@ -587,16 +587,208 @@ struct SettingsWindowView: View {
     // MARK: - 7. Notifications
 
     private var notificationsSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let prefs = store.announcements
+
+        return VStack(alignment: .leading, spacing: 16) {
             sectionHeader("Notifications & Announcements", subtitle: "Native macOS notifications and spoken connection announcements.")
 
-            GroupBox("Connection Announcer") {
-                Text("System notifications (UserNotifications), spoken announcements (AVSpeechSynthesizer), quiet hours, low-battery warnings, and active-call suppression will be enabled here in Phase 9 once the announcer backend is implemented.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(6)
+            GroupBox("Delivery") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Show macOS Notifications", isOn: Binding(
+                        get: { prefs.notificationsEnabled },
+                        set: { value in
+                            store.updateAnnouncements(updatingAnnouncements(prefs, notificationsEnabled: value))
+                        }
+                    ))
+                    Toggle("Play Sound on Connection Notification", isOn: Binding(
+                        get: { prefs.playSoundOnConnect },
+                        set: { value in
+                            store.updateAnnouncements(updatingAnnouncements(prefs, playSoundOnConnect: value))
+                        }
+                    ))
+                    Toggle("Enable Spoken Announcements", isOn: Binding(
+                        get: { prefs.spokenAnnouncementsEnabled },
+                        set: { value in
+                            store.updateAnnouncements(updatingAnnouncements(prefs, spokenAnnouncementsEnabled: value))
+                        }
+                    ))
+                    Toggle("Announce Battery Levels on Connect", isOn: Binding(
+                        get: { prefs.announceBatteryOnConnect },
+                        set: { value in
+                            store.updateAnnouncements(updatingAnnouncements(prefs, announceBatteryOnConnect: value))
+                        }
+                    ))
+                    Toggle("Announce Disconnection Aloud", isOn: Binding(
+                        get: { prefs.announceDisconnection },
+                        set: { value in
+                            store.updateAnnouncements(updatingAnnouncements(prefs, announceDisconnection: value))
+                        }
+                    ))
+                    Toggle("Suppress Speech During Active Calls / Mic Use", isOn: Binding(
+                        get: { prefs.suppressSpeechDuringActiveCalls },
+                        set: { value in
+                            store.updateAnnouncements(updatingAnnouncements(prefs, suppressSpeechDuringActiveCalls: value))
+                        }
+                    ))
+                }
+                .padding(6)
+            }
+
+            GroupBox("Voice & Volume") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("System Voice")
+                        Spacer()
+                        Picker("System Voice", selection: Binding(
+                            get: { prefs.voiceIdentifier ?? "" },
+                            set: { value in
+                                store.updateAnnouncements(
+                                    updatingAnnouncements(prefs, voiceIdentifier: value.isEmpty ? nil : value)
+                                )
+                            }
+                        )) {
+                            Text("System Default").tag("")
+                            ForEach(store.availableVoices) { voice in
+                                Text("\(voice.name) (\(voice.language))").tag(voice.id)
+                            }
+                        }
+                        .frame(width: 240)
+                    }
+
+                    HStack {
+                        Text("Announcement Volume (\(Int((prefs.speechVolume * 100).rounded()))%)")
+                        Spacer()
+                        Slider(
+                            value: Binding(
+                                get: { prefs.speechVolume },
+                                set: { value in
+                                    store.updateAnnouncements(updatingAnnouncements(prefs, speechVolume: value))
+                                }
+                            ),
+                            in: 0.0...1.0,
+                            step: 0.05
+                        )
+                        .frame(width: 200)
+                    }
+
+                    HStack {
+                        Button("Test Announcement") {
+                            store.triggerTestAnnouncement()
+                        }
+                        .controlSize(.small)
+                        Spacer()
+                    }
+                }
+                .padding(6)
+            }
+
+            GroupBox("Templates, Quiet Hours & Low Battery") {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Connect Template ({device}, {battery}, {leftBattery}, {rightBattery}, {caseBattery})")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("Connect template", text: Binding(
+                            get: { prefs.connectTemplate },
+                            set: { value in
+                                store.updateAnnouncements(updatingAnnouncements(prefs, connectTemplate: value))
+                            }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Disconnect Template")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("Disconnect template", text: Binding(
+                            get: { prefs.disconnectTemplate },
+                            set: { value in
+                                store.updateAnnouncements(updatingAnnouncements(prefs, disconnectTemplate: value))
+                            }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                    }
+
+                    Divider()
+
+                    Toggle("Low Battery Warnings", isOn: Binding(
+                        get: { prefs.lowBatteryWarningsEnabled },
+                        set: { value in
+                            store.updateAnnouncements(updatingAnnouncements(prefs, lowBatteryWarningsEnabled: value))
+                        }
+                    ))
+
+                    HStack {
+                        Text("Low Battery Threshold (\(prefs.lowBatteryThresholdPercent)%)")
+                        Spacer()
+                        Stepper(
+                            value: Binding(
+                                get: { prefs.lowBatteryThresholdPercent },
+                                set: { value in
+                                    store.updateAnnouncements(updatingAnnouncements(prefs, lowBatteryThresholdPercent: value))
+                                }
+                            ),
+                            in: 5...50,
+                            step: 5
+                        ) {
+                            EmptyView()
+                        }
+                    }
+
+                    Divider()
+
+                    Toggle("Quiet Hours (\(String(format: "%02d:%02d", prefs.quietHours.startHour, prefs.quietHours.startMinute)) – \(String(format: "%02d:%02d", prefs.quietHours.endHour, prefs.quietHours.endMinute)))", isOn: Binding(
+                        get: { prefs.quietHours.isEnabled },
+                        set: { value in
+                            let updatedQuiet = QuietHoursSchedule(
+                                isEnabled: value,
+                                startHour: prefs.quietHours.startHour,
+                                startMinute: prefs.quietHours.startMinute,
+                                endHour: prefs.quietHours.endHour,
+                                endMinute: prefs.quietHours.endMinute
+                            )
+                            store.updateAnnouncements(updatingAnnouncements(prefs, quietHours: updatedQuiet))
+                        }
+                    ))
+                }
+                .padding(6)
             }
         }
+    }
+
+    private func updatingAnnouncements(
+        _ base: AnnouncementPreferences,
+        notificationsEnabled: Bool? = nil,
+        spokenAnnouncementsEnabled: Bool? = nil,
+        announceDisconnection: Bool? = nil,
+        announceBatteryOnConnect: Bool? = nil,
+        playSoundOnConnect: Bool? = nil,
+        voiceIdentifier: String?? = nil,
+        speechVolume: Double? = nil,
+        connectTemplate: String? = nil,
+        disconnectTemplate: String? = nil,
+        lowBatteryWarningsEnabled: Bool? = nil,
+        lowBatteryThresholdPercent: Int? = nil,
+        quietHours: QuietHoursSchedule? = nil,
+        suppressSpeechDuringActiveCalls: Bool? = nil
+    ) -> AnnouncementPreferences {
+        AnnouncementPreferences(
+            notificationsEnabled: notificationsEnabled ?? base.notificationsEnabled,
+            spokenAnnouncementsEnabled: spokenAnnouncementsEnabled ?? base.spokenAnnouncementsEnabled,
+            announceDisconnection: announceDisconnection ?? base.announceDisconnection,
+            announceBatteryOnConnect: announceBatteryOnConnect ?? base.announceBatteryOnConnect,
+            playSoundOnConnect: playSoundOnConnect ?? base.playSoundOnConnect,
+            voiceIdentifier: voiceIdentifier ?? base.voiceIdentifier,
+            speechVolume: speechVolume ?? base.speechVolume,
+            connectTemplate: connectTemplate ?? base.connectTemplate,
+            disconnectTemplate: disconnectTemplate ?? base.disconnectTemplate,
+            lowBatteryWarningsEnabled: lowBatteryWarningsEnabled ?? base.lowBatteryWarningsEnabled,
+            lowBatteryThresholdPercent: lowBatteryThresholdPercent ?? base.lowBatteryThresholdPercent,
+            quietHours: quietHours ?? base.quietHours,
+            suppressSpeechDuringActiveCalls: suppressSpeechDuringActiveCalls ?? base.suppressSpeechDuringActiveCalls,
+            deduplicationWindowSeconds: base.deduplicationWindowSeconds
+        )
     }
 
     // MARK: - 8. Appearance

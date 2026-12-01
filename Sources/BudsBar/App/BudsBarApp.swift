@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Main-actor UI state store coordinating `BluetoothManager`, `DeviceMonitor`,
-/// local preference stores, and bounded redacted diagnostics for the Quick Panel and Settings window.
+/// `ConnectionAnnouncer`, local preference stores, and bounded redacted diagnostics.
 @MainActor
 @Observable
 public final class AppStateStore {
@@ -11,6 +11,8 @@ public final class AppStateStore {
     public private(set) var lastSelectedDevice: DiscoveredBluetoothDevice?
     public private(set) var permissionStatus: BluetoothPermissionStatus = .unknown
     public private(set) var appearance: AppearancePreferences
+    public private(set) var announcements: AnnouncementPreferences
+    public private(set) var availableVoices: [VoiceOption] = []
     public private(set) var savedEQProfiles: [CustomEqualizerProfile] = []
     public private(set) var savedTouchBackup: SavedTouchControlProfile?
     public private(set) var diagnosticsReport: String = ""
@@ -18,8 +20,11 @@ public final class AppStateStore {
 
     private let bluetoothManager: BluetoothManager?
     private let deviceMonitor: DeviceMonitor?
+    private let connectionAnnouncer: ConnectionAnnouncer?
+    private let speechOutput: (any SpeechOutputProtocol)?
     private let logger: DiagnosticsLogger?
     private let appearanceStore: AppearancePreferencesStore
+    private let announcementStore: AnnouncementPreferencesStore
     private let eqProfileStore: EqualizerProfileStore
     private let touchBackupStore: TouchControlProfileStore
     private var stateObservationTask: Task<Void, Never>?
@@ -30,8 +35,11 @@ public final class AppStateStore {
         capabilities: Buds3ProCapabilities = .buds3ProDefault,
         bluetoothManager: BluetoothManager? = nil,
         deviceMonitor: DeviceMonitor? = nil,
+        connectionAnnouncer: ConnectionAnnouncer? = nil,
+        speechOutput: (any SpeechOutputProtocol)? = nil,
         logger: DiagnosticsLogger? = nil,
         appearanceStore: AppearancePreferencesStore = AppearancePreferencesStore(),
+        announcementStore: AnnouncementPreferencesStore = AnnouncementPreferencesStore(),
         eqProfileStore: EqualizerProfileStore = EqualizerProfileStore(),
         touchBackupStore: TouchControlProfileStore = TouchControlProfileStore()
     ) {
@@ -39,11 +47,16 @@ public final class AppStateStore {
         self.capabilities = capabilities
         self.bluetoothManager = bluetoothManager
         self.deviceMonitor = deviceMonitor
+        self.connectionAnnouncer = connectionAnnouncer
+        self.speechOutput = speechOutput
         self.logger = logger
         self.appearanceStore = appearanceStore
+        self.announcementStore = announcementStore
         self.eqProfileStore = eqProfileStore
         self.touchBackupStore = touchBackupStore
         self.appearance = appearanceStore.load()
+        self.announcements = announcementStore.load()
+        self.availableVoices = speechOutput?.availableVoices() ?? []
         self.savedEQProfiles = eqProfileStore.loadProfiles()
         self.savedTouchBackup = touchBackupStore.loadBackup()
     }
@@ -56,10 +69,17 @@ public final class AppStateStore {
     public func apply(_ newState: DeviceState) {
         deviceState = newState
         onStatusPresentationChanged?()
+        if let connectionAnnouncer {
+            Task {
+                await connectionAnnouncer.handleStateChange(newState)
+            }
+        }
     }
 
     public func reloadLocalStores() {
         appearance = appearanceStore.load()
+        announcements = announcementStore.load()
+        availableVoices = speechOutput?.availableVoices() ?? availableVoices
         savedEQProfiles = eqProfileStore.loadProfiles()
         savedTouchBackup = touchBackupStore.loadBackup()
         onStatusPresentationChanged?()
@@ -67,6 +87,14 @@ public final class AppStateStore {
 
     public func startObserving() {
         guard stateObservationTask == nil else { return }
+
+        if let connectionAnnouncer {
+            let currentPrefs = announcements
+            Task {
+                await connectionAnnouncer.updatePreferences(currentPrefs)
+                _ = await connectionAnnouncer.requestNotificationAuthorization()
+            }
+        }
 
         if let deviceMonitor, let bluetoothManager {
             stateObservationTask = Task { [weak self] in
@@ -252,6 +280,26 @@ public final class AppStateStore {
         Task { try? await deviceMonitor.stopFindMyEarbuds() }
     }
 
+    // MARK: - Notifications & Announcements (Phase 9)
+
+    public func updateAnnouncements(_ updated: AnnouncementPreferences) {
+        announcements = updated
+        announcementStore.save(updated)
+        if let connectionAnnouncer {
+            Task {
+                await connectionAnnouncer.updatePreferences(updated)
+            }
+        }
+    }
+
+    public func triggerTestAnnouncement() {
+        guard let connectionAnnouncer else { return }
+        let snapshot = deviceState
+        Task {
+            await connectionAnnouncer.triggerTestAnnouncement(for: snapshot)
+        }
+    }
+
     // MARK: - Appearance & Diagnostics (Phase 8)
 
     public func updateAppearance(
@@ -292,6 +340,7 @@ public final class AppStateStore {
     public func shutdown() async {
         stateObservationTask?.cancel()
         stateObservationTask = nil
+        await speechOutput?.stopSpeaking()
         await deviceMonitor?.stop()
         await bluetoothManager?.stop()
     }
@@ -414,11 +463,22 @@ final class StatusBarController: NSObject {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let logger = DiagnosticsLogger()
+    private let speechOutput = AVFoundationSpeechAnnouncer()
+    private lazy var notificationService = MacOSNotificationService(logger: logger)
+    private lazy var audioMonitor = CoreAudioDeviceMonitor()
+    private lazy var connectionAnnouncer = ConnectionAnnouncer(
+        notificationService: notificationService,
+        speechOutput: speechOutput,
+        audioMonitor: audioMonitor,
+        logger: logger
+    )
     private lazy var bluetoothManager = BluetoothManager(logger: logger)
     private lazy var deviceMonitor = DeviceMonitor(bluetoothManager: bluetoothManager, logger: logger)
     private lazy var store = AppStateStore(
         bluetoothManager: bluetoothManager,
         deviceMonitor: deviceMonitor,
+        connectionAnnouncer: connectionAnnouncer,
+        speechOutput: speechOutput,
         logger: logger
     )
     private lazy var settingsController = SettingsWindowController(store: store)
