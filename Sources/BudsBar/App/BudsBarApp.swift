@@ -88,6 +88,13 @@ public final class AppStateStore {
         }
     }
 
+    public func setNoiseControlMode(_ mode: NoiseControlMode) {
+        guard let deviceMonitor else { return }
+        Task {
+            try? await deviceMonitor.setNoiseControlMode(mode)
+        }
+    }
+
     public func shutdown() async {
         stateObservationTask?.cancel()
         stateObservationTask = nil
@@ -96,9 +103,10 @@ public final class AppStateStore {
     }
 }
 
-/// Honest Phase 4 menu bar quick panel: displays real discovery, connection,
-/// live battery/placement/charging cards (explicit "—" when unknown), and read-only firmware.
-/// ANC, EQ, and Touch controls remain omitted until Phases 5–7 implement their backends.
+/// Honest Phase 5 menu bar quick panel: displays real discovery, connection,
+/// live battery/placement/charging cards (explicit "—" when unknown),
+/// backend-wired Noise Control mode selector, and read-only firmware.
+/// EQ and Touch controls remain omitted until Phases 6–7 implement their backends.
 struct FoundationPopoverView: View {
     let store: AppStateStore
     let onQuit: () -> Void
@@ -147,6 +155,32 @@ struct FoundationPopoverView: View {
                         charging: store.deviceState.battery.isCaseCharging,
                         placement: nil
                     )
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Noise Control")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        ForEach(NoiseControlMode.pickerOrder) { mode in
+                            let isSelected = store.deviceState.noiseControl.mode == .known(mode)
+                            Button {
+                                store.setNoiseControlMode(mode)
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Image(systemName: mode.symbolName)
+                                        .font(.caption)
+                                    Text(mode.displayName)
+                                        .font(.system(size: 10))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(isSelected ? .accentColor : nil)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
+                    }
                 }
 
                 HStack {
@@ -201,7 +235,7 @@ struct FoundationPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 290)
+        .frame(width: 300)
     }
 
     @ViewBuilder

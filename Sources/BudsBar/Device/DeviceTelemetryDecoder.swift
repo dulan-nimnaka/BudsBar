@@ -8,19 +8,22 @@ public struct DecodedStatusTelemetry: Sendable, Equatable {
     public let leftPlacement: PlacementState
     public let rightPlacement: PlacementState
     public let isCoupled: TelemetryValue<Bool>
+    public let noiseControl: NoiseControlSettings?
 
     public init(
         revision: TelemetryValue<Int> = .unknown,
         battery: BatteryTelemetry = .unknown,
         leftPlacement: PlacementState = .unknown,
         rightPlacement: PlacementState = .unknown,
-        isCoupled: TelemetryValue<Bool> = .unknown
+        isCoupled: TelemetryValue<Bool> = .unknown,
+        noiseControl: NoiseControlSettings? = nil
     ) {
         self.revision = revision
         self.battery = battery
         self.leftPlacement = leftPlacement
         self.rightPlacement = rightPlacement
         self.isCoupled = isCoupled
+        self.noiseControl = noiseControl
     }
 }
 
@@ -73,15 +76,20 @@ public enum DeviceTelemetryDecoder: Sendable {
             ),
             leftPlacement: leftPlacement,
             rightPlacement: rightPlacement,
-            isCoupled: .known(isCoupled)
+            isCoupled: .known(isCoupled),
+            noiseControl: nil
         )
     }
 
     /// Decodes `EXTENDED_STATUS_UPDATED` (MsgID 97 / 0x61) payload for Galaxy Buds3 Pro (SM-R630).
-    /// Core monitoring offsets:
+    /// Monitoring + Noise Control offsets:
     /// `[0]` revision, `[2]` batteryL, `[3]` batteryR, `[4]` isCoupled,
-    /// `[6]` placement (hi nibble L, lo nibble R), `[7]` batteryCase,
-    /// optional `[42]` chargingStatus (`bit4` L, `bit2` R, `bit0` Case) when `payload.count >= 43`.
+    /// `[6]` placement, `[7]` batteryCase, `[12]` noiseControlMode,
+    /// `[23]` ambientVolume, `[24]` ancLevel, `[26]` detectConversations,
+    /// `[27]` detectConversationsDuration, `[28]` ncWithOneEarbud,
+    /// `[29]` ambientCustomOn, `[30]` ambientCustom L/R nibbles, `[31]` ambientCustomTone,
+    /// `[33]` sidetone, `[34]` callPathControl (inverted: 0=on),
+    /// `[42]` chargingStatus, `[44]` extraHighAmbient.
     public static func decodeExtendedStatusUpdated(_ payload: Data) -> DecodedStatusTelemetry? {
         guard payload.count >= 8 else { return nil }
         let base = payload.startIndex
@@ -111,6 +119,73 @@ public enum DeviceTelemetryDecoder: Sendable {
             caseCharging = .unknown
         }
 
+        let mode: TelemetryValue<NoiseControlMode> = payload.count > 12
+            ? NoiseControlMode(rawValue: payload[base + 12]).map { .known($0) } ?? .unknown
+            : .unknown
+
+        let ambientVolume: TelemetryValue<Int> = payload.count > 23
+            ? .known(NoiseControlCommands.clamp(Int(payload[base + 23]), to: NoiseControlSettings.ambientVolumeRange))
+            : .unknown
+
+        let ancLevel: TelemetryValue<Int> = payload.count > 24
+            ? .known(NoiseControlCommands.clamp(Int(payload[base + 24]), to: NoiseControlSettings.ancLevelRange))
+            : .unknown
+
+        let detectConversations: TelemetryValue<Bool> = payload.count > 26
+            ? .known(payload[base + 26] == 1)
+            : .unknown
+
+        let detectConversationsDuration: TelemetryValue<ConversationDetectDuration> = payload.count > 27
+            ? ConversationDetectDuration(rawValue: payload[base + 27]).map { .known($0) } ?? .unknown
+            : .unknown
+
+        let ncWithOneEarbud: TelemetryValue<Bool> = payload.count > 28
+            ? .known(payload[base + 28] == 1)
+            : .unknown
+
+        let ambientCustomEnabled: TelemetryValue<Bool> = payload.count > 29
+            ? .known(payload[base + 29] == 1)
+            : .unknown
+
+        let (ambientCustomLeft, ambientCustomRight): (TelemetryValue<Int>, TelemetryValue<Int>) = payload.count > 30
+            ? (
+                .known(NoiseControlCommands.clamp(Int((payload[base + 30] & 0xF0) >> 4), to: NoiseControlSettings.ambientVolumeRange)),
+                .known(NoiseControlCommands.clamp(Int(payload[base + 30] & 0x0F), to: NoiseControlSettings.ambientVolumeRange))
+            )
+            : (.unknown, .unknown)
+
+        let ambientCustomTone: TelemetryValue<AmbientSoundTone> = payload.count > 31
+            ? AmbientSoundTone(rawValue: payload[base + 31]).map { .known($0) } ?? .unknown
+            : .unknown
+
+        let sidetone: TelemetryValue<Bool> = payload.count > 33
+            ? .known(payload[base + 33] == 1)
+            : .unknown
+
+        let ambientDuringCalls: TelemetryValue<Bool> = payload.count > 34
+            ? .known(payload[base + 34] == 0)
+            : .unknown
+
+        let extraHighAmbient: TelemetryValue<Bool> = payload.count > 44
+            ? .known(payload[base + 44] == 1)
+            : .unknown
+
+        let noiseSettings = NoiseControlSettings(
+            mode: mode,
+            ancLevel: ancLevel,
+            ambientVolume: ambientVolume,
+            extraHighAmbient: extraHighAmbient,
+            ambientCustomEnabled: ambientCustomEnabled,
+            ambientCustomLeft: ambientCustomLeft,
+            ambientCustomRight: ambientCustomRight,
+            ambientCustomTone: ambientCustomTone,
+            detectConversations: detectConversations,
+            detectConversationsDuration: detectConversationsDuration,
+            noiseControlsWithOneEarbud: ncWithOneEarbud,
+            sidetone: sidetone,
+            ambientDuringCalls: ambientDuringCalls
+        )
+
         return DecodedStatusTelemetry(
             revision: .known(revision),
             battery: BatteryTelemetry(
@@ -123,8 +198,15 @@ public enum DeviceTelemetryDecoder: Sendable {
             ),
             leftPlacement: leftPlacement,
             rightPlacement: rightPlacement,
-            isCoupled: .known(isCoupled)
+            isCoupled: .known(isCoupled),
+            noiseControl: noiseSettings
         )
+    }
+
+    /// Decodes push-event `NOISE_CONTROLS_UPDATE` (MsgID 119 / 0x77).
+    public static func decodeNoiseControlsUpdate(_ payload: Data) -> NoiseControlMode? {
+        guard let firstByte = payload.first else { return nil }
+        return NoiseControlMode(rawValue: firstByte)
     }
 
     /// Decodes read-only firmware version strings from `DEBUG_BUILD_INFO` (40) or `VERSION_INFO` (99).

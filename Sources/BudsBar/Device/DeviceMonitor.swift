@@ -1,8 +1,9 @@
 import Foundation
 
-/// Actor coordinating live Samsung SPP telemetry monitoring over `BluetoothManager`.
-/// Parses incoming RFCOMM bytes via `SPPMessageParser`, dispatches request/response
-/// queries through `SerialCommandQueue`, and publishes immutable `DeviceState` snapshots.
+/// Actor coordinating live Samsung SPP telemetry monitoring and validated control commands
+/// over `BluetoothManager`.
+/// Parses incoming RFCOMM bytes via `SPPMessageParser`, dispatches commands through
+/// `SerialCommandQueue`, and publishes immutable `DeviceState` snapshots.
 public actor DeviceMonitor {
     private let bluetoothManager: BluetoothManager
     private let logger: DiagnosticsLogger
@@ -102,6 +103,90 @@ public actor DeviceMonitor {
         }
     }
 
+    // MARK: - Noise Cancellation & Listening Controls (Phase 5)
+
+    public func setNoiseControlMode(_ mode: NoiseControlMode) async throws {
+        try await sendControlCommand(NoiseControlCommands.setMode(mode))
+        updateNoiseControl(currentState.noiseControl.updating(mode: .known(mode)))
+    }
+
+    public func setAncLevel(_ level: Int) async throws {
+        let clamped = NoiseControlCommands.clamp(level, to: NoiseControlSettings.ancLevelRange)
+        try await sendControlCommand(NoiseControlCommands.setAncLevel(clamped))
+        updateNoiseControl(currentState.noiseControl.updating(ancLevel: .known(clamped)))
+    }
+
+    public func setAmbientVolume(_ level: Int) async throws {
+        let clamped = NoiseControlCommands.clamp(level, to: NoiseControlSettings.ambientVolumeRange)
+        try await sendControlCommand(NoiseControlCommands.setAmbientVolume(clamped))
+        updateNoiseControl(currentState.noiseControl.updating(ambientVolume: .known(clamped)))
+    }
+
+    public func setExtraHighAmbient(_ enabled: Bool) async throws {
+        try await sendControlCommand(NoiseControlCommands.setExtraHighAmbient(enabled))
+        updateNoiseControl(currentState.noiseControl.updating(extraHighAmbient: .known(enabled)))
+    }
+
+    public func setCustomizeAmbient(
+        enabled: Bool,
+        left: Int,
+        right: Int,
+        tone: AmbientSoundTone
+    ) async throws {
+        let clampedLeft = NoiseControlCommands.clamp(left, to: NoiseControlSettings.ambientVolumeRange)
+        let clampedRight = NoiseControlCommands.clamp(right, to: NoiseControlSettings.ambientVolumeRange)
+        try await sendControlCommand(
+            NoiseControlCommands.setCustomizeAmbient(
+                enabled: enabled,
+                left: clampedLeft,
+                right: clampedRight,
+                tone: tone
+            )
+        )
+        updateNoiseControl(
+            currentState.noiseControl.updating(
+                ambientCustomEnabled: .known(enabled),
+                ambientCustomLeft: .known(clampedLeft),
+                ambientCustomRight: .known(clampedRight),
+                ambientCustomTone: .known(tone)
+            )
+        )
+    }
+
+    public func setDetectConversations(_ enabled: Bool) async throws {
+        try await sendControlCommand(NoiseControlCommands.setDetectConversations(enabled))
+        updateNoiseControl(currentState.noiseControl.updating(detectConversations: .known(enabled)))
+    }
+
+    public func setDetectConversationsDuration(_ duration: ConversationDetectDuration) async throws {
+        try await sendControlCommand(NoiseControlCommands.setDetectConversationsDuration(duration))
+        updateNoiseControl(currentState.noiseControl.updating(detectConversationsDuration: .known(duration)))
+    }
+
+    public func setNoiseControlsWithOneEarbud(_ enabled: Bool) async throws {
+        try await sendControlCommand(NoiseControlCommands.setNoiseControlsWithOneEarbud(enabled))
+        updateNoiseControl(currentState.noiseControl.updating(noiseControlsWithOneEarbud: .known(enabled)))
+    }
+
+    public func setSidetone(_ enabled: Bool) async throws {
+        try await sendControlCommand(NoiseControlCommands.setSidetone(enabled))
+        updateNoiseControl(currentState.noiseControl.updating(sidetone: .known(enabled)))
+    }
+
+    public func setAmbientDuringCalls(_ enabled: Bool) async throws {
+        try await sendControlCommand(NoiseControlCommands.setAmbientDuringCalls(enabled))
+        updateNoiseControl(currentState.noiseControl.updating(ambientDuringCalls: .known(enabled)))
+    }
+
+    private func sendControlCommand(_ message: SPPMessage) async throws {
+        guard currentState.connectionState.isConnected else {
+            throw TransportError.notConnected
+        }
+        _ = try await commandQueue.enqueue(message)
+    }
+
+    // MARK: - Transport & Protocol Handling
+
     private func handleBluetoothStateChange(_ btState: DeviceState) async {
         let nowConnected = btState.connectionState.isConnected
 
@@ -120,7 +205,8 @@ public actor DeviceMonitor {
                     battery: .unknown,
                     leftPlacement: .unknown,
                     rightPlacement: .unknown,
-                    firmwareVersion: .unknown
+                    firmwareVersion: .unknown,
+                    noiseControl: .unknown
                 )
             )
             return
@@ -133,7 +219,8 @@ public actor DeviceMonitor {
             battery: currentState.battery,
             leftPlacement: currentState.leftPlacement,
             rightPlacement: currentState.rightPlacement,
-            firmwareVersion: currentState.firmwareVersion
+            firmwareVersion: currentState.firmwareVersion,
+            noiseControl: currentState.noiseControl
         )
         publishState(merged)
 
@@ -178,6 +265,13 @@ public actor DeviceMonitor {
                 await logger.log(.warning, category: "Device", "Ignored malformed EXTENDED_STATUS_UPDATED payload (\(message.payload.count)B)")
             }
 
+        case .noiseControlsUpdate:
+            if let mode = DeviceTelemetryDecoder.decodeNoiseControlsUpdate(message.payload) {
+                updateNoiseControl(currentState.noiseControl.updating(mode: .known(mode)))
+            } else {
+                await logger.log(.warning, category: "Device", "Ignored malformed NOISE_CONTROLS_UPDATE payload (\(message.payload.count)B)")
+            }
+
         case .debugBuildInfo, .versionInfo:
             applyFirmwarePayload(message.payload)
 
@@ -194,7 +288,8 @@ public actor DeviceMonitor {
             battery: decoded.battery,
             leftPlacement: decoded.leftPlacement,
             rightPlacement: decoded.rightPlacement,
-            firmwareVersion: currentState.firmwareVersion
+            firmwareVersion: currentState.firmwareVersion,
+            noiseControl: decoded.noiseControl ?? currentState.noiseControl
         )
         publishState(updated)
     }
@@ -209,7 +304,22 @@ public actor DeviceMonitor {
             battery: currentState.battery,
             leftPlacement: currentState.leftPlacement,
             rightPlacement: currentState.rightPlacement,
-            firmwareVersion: decodedVersion
+            firmwareVersion: decodedVersion,
+            noiseControl: currentState.noiseControl
+        )
+        publishState(updated)
+    }
+
+    private func updateNoiseControl(_ noiseControl: NoiseControlSettings) {
+        let updated = DeviceState(
+            model: currentState.model,
+            deviceName: currentState.deviceName,
+            connectionState: currentState.connectionState,
+            battery: currentState.battery,
+            leftPlacement: currentState.leftPlacement,
+            rightPlacement: currentState.rightPlacement,
+            firmwareVersion: currentState.firmwareVersion,
+            noiseControl: noiseControl
         )
         publishState(updated)
     }
