@@ -10,6 +10,7 @@ public struct DecodedStatusTelemetry: Sendable, Equatable {
     public let isCoupled: TelemetryValue<Bool>
     public let noiseControl: NoiseControlSettings?
     public let equalizerPreset: TelemetryValue<EqualizerPreset>?
+    public let touchControls: TouchControlSettings?
 
     public init(
         revision: TelemetryValue<Int> = .unknown,
@@ -18,7 +19,8 @@ public struct DecodedStatusTelemetry: Sendable, Equatable {
         rightPlacement: PlacementState = .unknown,
         isCoupled: TelemetryValue<Bool> = .unknown,
         noiseControl: NoiseControlSettings? = nil,
-        equalizerPreset: TelemetryValue<EqualizerPreset>? = nil
+        equalizerPreset: TelemetryValue<EqualizerPreset>? = nil,
+        touchControls: TouchControlSettings? = nil
     ) {
         self.revision = revision
         self.battery = battery
@@ -27,6 +29,7 @@ public struct DecodedStatusTelemetry: Sendable, Equatable {
         self.isCoupled = isCoupled
         self.noiseControl = noiseControl
         self.equalizerPreset = equalizerPreset
+        self.touchControls = touchControls
     }
 }
 
@@ -49,10 +52,6 @@ public struct DecodedCustomEqualizer: Sendable, Equatable {
 /// Never fabricates or estimates missing telemetry — unavailable or sentinel values always decode to `.unknown`.
 public enum DeviceTelemetryDecoder: Sendable {
     /// Decodes `STATUS_UPDATED` (MsgID 96 / 0x60) payload.
-    /// Layout (Buds+ and newer, incl. SM-R630):
-    /// `[0]` revision, `[1]` batteryL, `[2]` batteryR, `[3]` isCoupled,
-    /// `[4]` mainConnection, `[5]` placement (hi nibble L, lo nibble R),
-    /// `[6]` batteryCase, optional `[7]` chargingStatus (`bit4` L, `bit2` R, `bit0` Case).
     public static func decodeStatusUpdated(_ payload: Data) -> DecodedStatusTelemetry? {
         guard payload.count >= 7 else { return nil }
         let base = payload.startIndex
@@ -96,19 +95,15 @@ public enum DeviceTelemetryDecoder: Sendable {
             rightPlacement: rightPlacement,
             isCoupled: .known(isCoupled),
             noiseControl: nil,
-            equalizerPreset: nil
+            equalizerPreset: nil,
+            touchControls: nil
         )
     }
 
     /// Decodes `EXTENDED_STATUS_UPDATED` (MsgID 97 / 0x61) payload for Galaxy Buds3 Pro (SM-R630).
-    /// Monitoring + Equalizer + Noise Control offsets:
-    /// `[0]` revision, `[2]` batteryL, `[3]` batteryR, `[4]` isCoupled,
-    /// `[6]` placement, `[7]` batteryCase, `[9]` equalizerMode, `[12]` noiseControlMode,
-    /// `[23]` ambientVolume, `[24]` ancLevel, `[26]` detectConversations,
-    /// `[27]` detectConversationsDuration, `[28]` ncWithOneEarbud,
-    /// `[29]` ambientCustomOn, `[30]` ambientCustom L/R nibbles, `[31]` ambientCustomTone,
-    /// `[33]` sidetone, `[34]` callPathControl (inverted: 0=on),
-    /// `[42]` chargingStatus, `[44]` extraHighAmbient.
+    /// Offsets include battery (`[2]`, `[3]`, `[7]`), placement (`[6]`), equalizer (`[9]`),
+    /// touch lock (`[10]` bit 7), L/R touch-and-hold (`[11]`), noise mode (`[12]`),
+    /// L/R noise cycle masks (`[21]`), noise details (`[23..34]`, `[44]`), and charging (`[42]`).
     public static func decodeExtendedStatusUpdated(_ payload: Data) -> DecodedStatusTelemetry? {
         guard payload.count >= 8 else { return nil }
         let base = payload.startIndex
@@ -141,6 +136,43 @@ public enum DeviceTelemetryDecoder: Sendable {
         let eqPreset: TelemetryValue<EqualizerPreset> = payload.count > 9
             ? EqualizerPreset(rawValue: payload[base + 9]).map { .known($0) } ?? .unknown
             : .unknown
+
+        // Touch controls (Buds2+ / Buds3 Pro): [10] bit 7 == 0 means touchpad locked.
+        let touchpadLocked: TelemetryValue<Bool> = payload.count > 10
+            ? .known((payload[base + 10] & 0x80) == 0)
+            : .unknown
+
+        let (leftTouchHold, rightTouchHold): (TelemetryValue<TouchHoldAction>, TelemetryValue<TouchHoldAction>)
+        if payload.count > 11 {
+            let touchByte = payload[base + 11]
+            leftTouchHold = TouchHoldAction(rawValue: (touchByte & 0xF0) >> 4).map { .known($0) } ?? .unknown
+            rightTouchHold = TouchHoldAction(rawValue: touchByte & 0x0F).map { .known($0) } ?? .unknown
+        } else {
+            leftTouchHold = .unknown
+            rightTouchHold = .unknown
+        }
+
+        let (leftNoiseCycle, rightNoiseCycle): (
+            TelemetryValue<NoiseControlCycleMask>,
+            TelemetryValue<NoiseControlCycleMask>
+        )
+        if payload.count > 21 {
+            let cycleByte = payload[base + 21]
+            rightNoiseCycle = .known(NoiseControlCycleMask(rawValue: cycleByte & 0x0F))
+            leftNoiseCycle = .known(NoiseControlCycleMask(rawValue: (cycleByte & 0xF0) >> 4))
+        } else {
+            leftNoiseCycle = .unknown
+            rightNoiseCycle = .unknown
+        }
+
+        let touchSettings = TouchControlSettings(
+            touchpadLocked: touchpadLocked,
+            leftTouchHold: leftTouchHold,
+            rightTouchHold: rightTouchHold,
+            leftNoiseCycle: leftNoiseCycle,
+            rightNoiseCycle: rightNoiseCycle,
+            hasReadExistingSettings: payload.count > 11
+        )
 
         let mode: TelemetryValue<NoiseControlMode> = payload.count > 12
             ? NoiseControlMode(rawValue: payload[base + 12]).map { .known($0) } ?? .unknown
@@ -223,7 +255,8 @@ public enum DeviceTelemetryDecoder: Sendable {
             rightPlacement: rightPlacement,
             isCoupled: .known(isCoupled),
             noiseControl: noiseSettings,
-            equalizerPreset: eqPreset
+            equalizerPreset: eqPreset,
+            touchControls: touchSettings
         )
     }
 
@@ -233,10 +266,7 @@ public enum DeviceTelemetryDecoder: Sendable {
         return NoiseControlMode(rawValue: firstByte)
     }
 
-    /// Decodes `CUSTOM_EQUALIZE_RECV` (MsgID 105 / 0x69):
-    /// `[0] presetCount`, `[1] bandCount`,
-    /// `[(presetCount - 1) * bandCount]` preset curves (omitting the flat Normal preset),
-    /// followed by `[bandCount]` stored custom band gains (signed `Int8` in `-10...10`).
+    /// Decodes `CUSTOM_EQUALIZE_RECV` (MsgID 105 / 0x69).
     public static func decodeCustomEqualizerData(_ payload: Data) -> DecodedCustomEqualizer? {
         guard payload.count >= 2 else { return nil }
         let base = payload.startIndex
@@ -281,7 +311,6 @@ public enum DeviceTelemetryDecoder: Sendable {
     }
 
     /// Decodes read-only firmware version strings from `DEBUG_BUILD_INFO` (40) or `VERSION_INFO` (99).
-    /// Rejects empty or non-printable payloads as `.unknown`.
     public static func decodeFirmwareVersion(_ payload: Data) -> TelemetryValue<String> {
         guard !payload.isEmpty else { return .unknown }
 
