@@ -12,8 +12,7 @@ final class SettingsViewState {
 }
 
 /// Full 10-section native macOS Settings window (`REQ-009`).
-/// Strictly exposes controls backed by real implementations; upcoming Phase 9–10
-/// services are labeled honestly rather than rendered as non-functional toggles.
+/// Every control is backed by real implementations with honest unknown/unbundled states.
 struct SettingsWindowView: View {
     let store: AppStateStore
     let viewState: SettingsViewState
@@ -930,14 +929,31 @@ struct SettingsWindowView: View {
     // MARK: - 9. Diagnostics
 
     private var diagnosticsSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            sectionHeader("Diagnostics", subtitle: "Bounded, MAC-redacted diagnostic log for troubleshooting.")
+        let metrics = store.securityMetrics
+        return VStack(alignment: .leading, spacing: 16) {
+            sectionHeader("Diagnostics", subtitle: "Security posture, protocol health counters, and bounded redacted troubleshooting logs.")
+
+            GroupBox("Security & Protocol Health") {
+                VStack(spacing: 8) {
+                    infoRow("Firmware Flashing (FOTA)", SecurityGuard.isFirmwareFlashingBlocked(capabilities: store.capabilities) ? "Blocked (Read-Only)" : "Enabled")
+                    Divider()
+                    infoRow("Network Telemetry", "Disabled (Zero Network Calls)")
+                    Divider()
+                    infoRow("Valid SPP Frames Received", "\(metrics.framesReceived)", monospaced: true)
+                    Divider()
+                    infoRow("Rejected Frames (CRC / Framing / Overflow)", "\(metrics.crcErrors) / \(metrics.framingErrors) / \(metrics.bufferOverflows)", monospaced: true)
+                    Divider()
+                    infoRow("Malformed Payloads Ignored", "\(metrics.malformedPayloads)", monospaced: true)
+                }
+                .padding(6)
+            }
 
             HStack(spacing: 10) {
-                Button("Refresh Logs") {
+                Button("Refresh Report") {
                     store.refreshDiagnosticsReport()
+                    viewState.copiedDiagnostics = false
                 }
-                Button(viewState.copiedDiagnostics ? "Copied!" : "Copy Redacted Log") {
+                Button(viewState.copiedDiagnostics ? "Copied!" : "Copy Redacted Support Report") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(store.diagnosticsReport, forType: .string)
                     viewState.copiedDiagnostics = true
@@ -948,7 +964,7 @@ struct SettingsWindowView: View {
                 }
             }
 
-            GroupBox("Redacted Log Output") {
+            GroupBox("Redacted Support Report & Logs") {
                 ScrollView {
                     Text(store.diagnosticsReport.isEmpty ? "No diagnostic entries recorded yet." : store.diagnosticsReport)
                         .font(.caption.monospaced())
@@ -956,7 +972,7 @@ struct SettingsWindowView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(6)
                 }
-                .frame(height: 260)
+                .frame(height: 240)
             }
         }
     }
@@ -964,12 +980,13 @@ struct SettingsWindowView: View {
     // MARK: - 10. About
 
     private var aboutSection: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.11.0-dev"
+        return VStack(alignment: .leading, spacing: 16) {
             sectionHeader("About BudsBar", subtitle: "Native macOS menu bar companion for Samsung Galaxy Buds3 Pro (SM-R630).")
 
             GroupBox {
                 VStack(alignment: .leading, spacing: 8) {
-                    infoRow("Version", "0.8.0 (Phase 8 Build)")
+                    infoRow("Version", appVersion)
                     Divider()
                     infoRow("Target Hardware", "Samsung Galaxy Buds3 Pro (SM-R630)")
                     Divider()

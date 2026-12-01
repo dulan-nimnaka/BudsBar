@@ -272,7 +272,7 @@ private final class RFCOMMStateBox: NSObject, IOBluetoothRFCOMMChannelDelegate, 
         data dataPointer: UnsafeMutableRawPointer!,
         length dataLength: Int
     ) {
-        guard let dataPointer, dataLength > 0 else { return }
+        guard let dataPointer, SecurityGuard.isValidIncomingChunkLength(dataLength) else { return }
         let copied = Data(bytes: dataPointer, count: dataLength)
         continuation?.yield(.receivedData(copied))
     }

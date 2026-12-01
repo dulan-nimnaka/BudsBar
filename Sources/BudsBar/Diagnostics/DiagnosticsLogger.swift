@@ -70,13 +70,9 @@ public actor DiagnosticsLogger {
         }.joined(separator: "\n")
     }
 
-    /// Redacts Bluetooth MAC addresses (colon- or hyphen-delimited) to prevent leaking device identifiers.
+    /// Redacts Bluetooth MAC addresses, macOS user home paths, labeled serial numbers,
+    /// and ASCII control characters via `LogRedactor`.
     public nonisolated static func redactSensitiveIdentifiers(in text: String) -> String {
-        let pattern = #"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
-            return text
-        }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "[REDACTED-MAC]")
+        LogRedactor.sanitize(text)
     }
 }

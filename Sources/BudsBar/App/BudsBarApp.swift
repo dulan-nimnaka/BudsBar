@@ -18,6 +18,7 @@ public final class AppStateStore {
     public private(set) var availableVoices: [VoiceOption] = []
     public private(set) var savedEQProfiles: [CustomEqualizerProfile] = []
     public private(set) var savedTouchBackup: SavedTouchControlProfile?
+    public private(set) var securityMetrics: ProtocolSecurityMetrics = .zero
     public private(set) var diagnosticsReport: String = ""
     public let capabilities: Buds3ProCapabilities
 
@@ -302,7 +303,9 @@ public final class AppStateStore {
     }
 
     public func saveCustomEQProfile(name: String, bands: [Int]) {
-        let profile = CustomEqualizerProfile(name: name, bands: bands)
+        let cleanName = SecurityGuard.sanitizeUserLabel(name)
+        guard !cleanName.isEmpty else { return }
+        let profile = CustomEqualizerProfile(name: cleanName, bands: bands)
         eqProfileStore.saveProfile(profile)
         savedEQProfiles = eqProfileStore.loadProfiles()
     }
@@ -453,10 +456,26 @@ public final class AppStateStore {
     }
 
     public func refreshDiagnosticsReport() {
-        guard let logger else { return }
+        let snapshotState = deviceState
+        let caps = capabilities
+        let historyEnabled = automation.historyEnabled
+        let historyCount = historySummary.totalRecords
+        let monitor = deviceMonitor
+        let logActor = logger
+
         Task { [weak self] in
-            let report = await logger.exportRedactedReport()
+            let metrics = await monitor?.snapshotSecurityMetrics() ?? .zero
+            let rawLogs = await logActor?.exportRedactedReport() ?? ""
+            let report = DiagnosticsReportBuilder.buildReport(
+                deviceState: snapshotState,
+                capabilities: caps,
+                securityMetrics: metrics,
+                historyEnabled: historyEnabled,
+                historyRecordCount: historyCount,
+                redactedLogText: rawLogs
+            )
             await MainActor.run {
+                self?.securityMetrics = metrics
                 self?.diagnosticsReport = report
             }
         }
@@ -467,7 +486,7 @@ public final class AppStateStore {
         Task { [weak self] in
             await logger.clear()
             await MainActor.run {
-                self?.diagnosticsReport = ""
+                self?.refreshDiagnosticsReport()
             }
         }
     }
