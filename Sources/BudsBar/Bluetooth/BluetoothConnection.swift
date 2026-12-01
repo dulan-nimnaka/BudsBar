@@ -52,6 +52,10 @@ public actor BluetoothConnection {
         isConnectedState
     }
 
+    public func markConnected() {
+        isConnectedState = true
+    }
+
     public func markDisconnected() {
         isConnectedState = false
     }

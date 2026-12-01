@@ -20,6 +20,7 @@ public final class AppStateStore {
     public private(set) var savedTouchBackup: SavedTouchControlProfile?
     public private(set) var securityMetrics: ProtocolSecurityMetrics = .zero
     public private(set) var diagnosticsReport: String = ""
+    public private(set) var lastDispatchedCustomBands: [Int]?
     public let capabilities: Buds3ProCapabilities
 
     private let bluetoothManager: BluetoothManager?
@@ -34,7 +35,10 @@ public final class AppStateStore {
     private let automationStore: AutomationPreferencesStore
     private let eqProfileStore: EqualizerProfileStore
     private let touchBackupStore: TouchControlProfileStore
+    private let liveCustomEQDebounce: Duration
     private var stateObservationTask: Task<Void, Never>?
+    private var touchActionTask: Task<Void, Never>?
+    private var liveEQDebounceTask: Task<Void, Never>?
     private var onStatusPresentationChanged: (() -> Void)?
 
     public init(
@@ -51,7 +55,8 @@ public final class AppStateStore {
         announcementStore: AnnouncementPreferencesStore = AnnouncementPreferencesStore(),
         automationStore: AutomationPreferencesStore = AutomationPreferencesStore(),
         eqProfileStore: EqualizerProfileStore = EqualizerProfileStore(),
-        touchBackupStore: TouchControlProfileStore = TouchControlProfileStore()
+        touchBackupStore: TouchControlProfileStore = TouchControlProfileStore(),
+        liveCustomEQDebounce: Duration = .milliseconds(150)
     ) {
         self.deviceState = deviceState
         self.capabilities = capabilities
@@ -67,6 +72,7 @@ public final class AppStateStore {
         self.automationStore = automationStore
         self.eqProfileStore = eqProfileStore
         self.touchBackupStore = touchBackupStore
+        self.liveCustomEQDebounce = liveCustomEQDebounce
         self.appearance = appearanceStore.load()
         self.announcements = announcementStore.load()
         self.automation = automationStore.load()
@@ -82,6 +88,10 @@ public final class AppStateStore {
     }
 
     public func apply(_ newState: DeviceState) {
+        if !newState.connectionState.isConnected {
+            cancelPendingLiveCustomEQ()
+            lastDispatchedCustomBands = nil
+        }
         deviceState = newState
         onStatusPresentationChanged?()
         if let connectionAnnouncer {
@@ -156,6 +166,13 @@ public final class AppStateStore {
                     self.apply(state)
                 }
             }
+            touchActionTask = Task { [weak self] in
+                let actions = deviceMonitor.touchActionEvents
+                for await action in actions {
+                    guard let self else { break }
+                    self.handleEarbudTouchAction(action)
+                }
+            }
         } else if let bluetoothManager {
             stateObservationTask = Task { [weak self] in
                 await bluetoothManager.start()
@@ -227,6 +244,8 @@ public final class AppStateStore {
     }
 
     public func disconnect() {
+        cancelPendingLiveCustomEQ()
+        lastDispatchedCustomBands = nil
         guard let bluetoothManager else { return }
         Task {
             await bluetoothManager.disconnect()
@@ -283,13 +302,40 @@ public final class AppStateStore {
     // MARK: - Equalizer Actions (Phase 6)
 
     public func setEqualizerPreset(_ preset: EqualizerPreset) {
+        cancelPendingLiveCustomEQ()
+        if preset != .custom {
+            lastDispatchedCustomBands = nil
+        }
         guard let deviceMonitor else { return }
         Task { try? await deviceMonitor.setEqualizerPreset(preset) }
     }
 
     public func applyCustomEqualizer(bands: [Int]) {
+        cancelPendingLiveCustomEQ()
+        let normalized = CustomEqualizerProfile.normalizedBands(bands)
+        lastDispatchedCustomBands = normalized
         guard let deviceMonitor else { return }
-        Task { try? await deviceMonitor.applyCustomEqualizer(bands: bands) }
+        Task { try? await deviceMonitor.applyCustomEqualizer(bands: normalized) }
+    }
+
+    /// Coalesces rapid 9-band slider adjustments into bounded custom DSP updates while adjusting live.
+    public func scheduleLiveCustomEqualizer(bands: [Int], flushImmediately: Bool = false) {
+        guard deviceState.connectionState.isConnected, deviceMonitor != nil else { return }
+        let normalized = CustomEqualizerProfile.normalizedBands(bands)
+        if normalized == lastDispatchedCustomBands, deviceState.equalizer.activePreset == .known(.custom) {
+            return
+        }
+        if flushImmediately {
+            applyCustomEqualizer(bands: normalized)
+            return
+        }
+        cancelPendingLiveCustomEQ()
+        let delay = liveCustomEQDebounce
+        liveEQDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self, self.deviceState.connectionState.isConnected else { return }
+            self.applyCustomEqualizer(bands: normalized)
+        }
     }
 
     public func requestCustomEqualizerData() {
@@ -298,8 +344,15 @@ public final class AppStateStore {
     }
 
     public func resetEqualizerToDefaults() {
+        cancelPendingLiveCustomEQ()
+        lastDispatchedCustomBands = nil
         guard let deviceMonitor else { return }
         Task { try? await deviceMonitor.resetEqualizerToDefaults() }
+    }
+
+    private func cancelPendingLiveCustomEQ() {
+        liveEQDebounceTask?.cancel()
+        liveEQDebounceTask = nil
     }
 
     public func saveCustomEQProfile(name: String, bands: [Int]) {
@@ -456,6 +509,22 @@ public final class AppStateStore {
     }
 
     public func refreshDiagnosticsReport() {
+        Task { [weak self] in
+            await self?.rebuildDiagnosticsReport()
+        }
+    }
+
+    public func copyDiagnosticsReport() {
+        Task { [weak self] in
+            guard let self else { return }
+            let freshReport = await self.rebuildDiagnosticsReport()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(freshReport, forType: .string)
+        }
+    }
+
+    @discardableResult
+    public func rebuildDiagnosticsReport() async -> String {
         let snapshotState = deviceState
         let caps = capabilities
         let historyEnabled = automation.historyEnabled
@@ -463,22 +532,19 @@ public final class AppStateStore {
         let monitor = deviceMonitor
         let logActor = logger
 
-        Task { [weak self] in
-            let metrics = await monitor?.snapshotSecurityMetrics() ?? .zero
-            let rawLogs = await logActor?.exportRedactedReport() ?? ""
-            let report = DiagnosticsReportBuilder.buildReport(
-                deviceState: snapshotState,
-                capabilities: caps,
-                securityMetrics: metrics,
-                historyEnabled: historyEnabled,
-                historyRecordCount: historyCount,
-                redactedLogText: rawLogs
-            )
-            await MainActor.run {
-                self?.securityMetrics = metrics
-                self?.diagnosticsReport = report
-            }
-        }
+        let metrics = await monitor?.snapshotSecurityMetrics() ?? .zero
+        let rawLogs = await logActor?.exportRedactedReport() ?? ""
+        let report = DiagnosticsReportBuilder.buildReport(
+            deviceState: snapshotState,
+            capabilities: caps,
+            securityMetrics: metrics,
+            historyEnabled: historyEnabled,
+            historyRecordCount: historyCount,
+            redactedLogText: rawLogs
+        )
+        securityMetrics = metrics
+        diagnosticsReport = report
+        return report
     }
 
     public func clearDiagnosticsLogs() {
@@ -491,9 +557,28 @@ public final class AppStateStore {
         }
     }
 
+    private func handleEarbudTouchAction(_ action: TouchHoldAction) {
+        guard action == .spotify else { return }
+        if let spotifyURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.spotify.client") {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: spotifyURL, configuration: config) { [logger] _, error in
+                if let error, let logger {
+                    Task { await logger.log(.warning, category: "App", "Could not open Spotify: \(error.localizedDescription)") }
+                }
+            }
+        } else if let logger {
+            Task { await logger.log(.info, category: "App", "Spotify touch-and-hold received, but Spotify.app is not installed") }
+        }
+    }
+
     public func shutdown() async {
+        cancelPendingLiveCustomEQ()
+        lastDispatchedCustomBands = nil
         stateObservationTask?.cancel()
         stateObservationTask = nil
+        touchActionTask?.cancel()
+        touchActionTask = nil
         await speechOutput?.stopSpeaking()
         await deviceMonitor?.stop()
         await bluetoothManager?.stop()

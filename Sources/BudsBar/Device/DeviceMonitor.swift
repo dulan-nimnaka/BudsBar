@@ -15,12 +15,19 @@ public actor DeviceMonitor {
     private var currentState: DeviceState = .initial
     private var currentFirmwareInfo: FirmwareInfo = .unknown
     private var securityMetrics: ProtocolSecurityMetrics = .zero
+    private var negotiatedFramingMode: SPPFramingMode = .standard
+    private var sentManagerHandshake: Bool = false
+    private var hasQueriedFirmwareCandidates: Bool = false
+    private var awaitingEqualizerAck: Bool = false
+    private var firmwareQueryFallbackTask: Task<Void, Never>?
     private var stateContinuation: AsyncStream<DeviceState>.Continuation?
+    private var touchActionContinuation: AsyncStream<TouchHoldAction>.Continuation?
     private var bluetoothStateTask: Task<Void, Never>?
     private var incomingDataTask: Task<Void, Never>?
     private var wasConnected: Bool = false
 
     public nonisolated let stateUpdates: AsyncStream<DeviceState>
+    public nonisolated let touchActionEvents: AsyncStream<TouchHoldAction>
 
     public init(
         bluetoothManager: BluetoothManager,
@@ -44,6 +51,12 @@ public actor DeviceMonitor {
             capturedContinuation = continuation
         }
         self.stateContinuation = capturedContinuation
+
+        var capturedTouchContinuation: AsyncStream<TouchHoldAction>.Continuation?
+        self.touchActionEvents = AsyncStream { continuation in
+            capturedTouchContinuation = continuation
+        }
+        self.touchActionContinuation = capturedTouchContinuation
     }
 
     public func start() {
@@ -76,9 +89,15 @@ public actor DeviceMonitor {
         bluetoothStateTask = nil
         incomingDataTask?.cancel()
         incomingDataTask = nil
+        firmwareQueryFallbackTask?.cancel()
+        firmwareQueryFallbackTask = nil
         await commandQueue.cancelAll()
         parser.reset()
         wasConnected = false
+        sentManagerHandshake = false
+        hasQueriedFirmwareCandidates = false
+        awaitingEqualizerAck = false
+        negotiatedFramingMode = .standard
         currentFirmwareInfo = .unknown
         publishState(.initial)
     }
@@ -95,19 +114,53 @@ public actor DeviceMonitor {
         securityMetrics
     }
 
-    /// Requests read-only firmware build information (`DEBUG_BUILD_INFO`, MsgID 40).
+    /// Sends the read-only Samsung client handshake (`MANAGER_INFO` 136), then queries firmware version
+    /// (`VERSION_INFO` 99, `DEBUG_GET_VERSION` 36, `DEBUG_BUILD_INFO` 40) once `MANAGER_INFO` responds (or after a short fallback).
     public func requestFirmwareVersion() async {
         guard currentState.connectionState.isConnected else { return }
-        let query = SPPMessage(messageId: SamsungMessageID.debugBuildInfo.rawValue)
-        do {
-            if let response = try await commandQueue.enqueue(
-                query,
-                expectingResponseId: SamsungMessageID.debugBuildInfo.rawValue
-            ) {
-                applyFirmwarePayload(response.payload)
+        if !sentManagerHandshake {
+            sentManagerHandshake = true
+            let handshake = SPPMessage(
+                messageId: SamsungMessageID.managerInfo.rawValue,
+                type: .request,
+                payload: Data([0x01, 0x02, 0x00]),
+                framingMode: negotiatedFramingMode
+            )
+            do {
+                _ = try await commandQueue.enqueue(handshake)
+                await logger.log(.debug, category: "Protocol", "TX SPP handshake id=\(SamsungMessageID.managerInfo.rawValue) mode=\(negotiatedFramingMode)")
+            } catch {
+                await logger.log(.debug, category: "Device", "Handshake id=136 failed to send: \(error)")
             }
-        } catch {
-            await logger.log(.warning, category: "Device", "Firmware version query did not complete: \(error)")
+            firmwareQueryFallbackTask?.cancel()
+            firmwareQueryFallbackTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
+                await self?.sendFirmwareQueriesIfNeeded()
+            }
+            return
+        }
+        await sendFirmwareQueriesIfNeeded()
+    }
+
+    private func sendFirmwareQueriesIfNeeded() async {
+        guard currentState.connectionState.isConnected,
+              currentState.firmwareVersion == .unknown,
+              !hasQueriedFirmwareCandidates else {
+            return
+        }
+        hasQueriedFirmwareCandidates = true
+        let candidates: [SamsungMessageID] = [.versionInfo, .debugGetVersion, .debugBuildInfo]
+        for candidate in candidates {
+            guard currentState.connectionState.isConnected else { return }
+            if currentState.firmwareVersion != .unknown { return }
+            let query = SPPMessage(messageId: candidate.rawValue, framingMode: negotiatedFramingMode)
+            do {
+                _ = try await commandQueue.enqueue(query)
+                await logger.log(.debug, category: "Protocol", "TX SPP query id=\(candidate.rawValue) mode=\(negotiatedFramingMode)")
+            } catch {
+                await logger.log(.debug, category: "Device", "Firmware query id=\(candidate.rawValue) failed to send: \(error)")
+            }
         }
     }
 
@@ -204,33 +257,61 @@ public actor DeviceMonitor {
         _ preset: EqualizerPreset,
         useOneBasedWireIndex: Bool = false
     ) async throws {
-        try await sendControlCommand(
-            EqualizerCommands.setPreset(preset, useOneBasedWireIndex: useOneBasedWireIndex)
-        )
+        guard currentState.connectionState.isConnected else {
+            throw TransportError.notConnected
+        }
+        let previousEqualizer = currentState.equalizer
+        let previousAwaitingAck = awaitingEqualizerAck
+        awaitingEqualizerAck = true
         updateEqualizer(
-            currentState.equalizer.updating(
+            previousEqualizer.updating(
                 activePreset: .known(preset),
                 lastDSPCommandAcknowledged: false
             )
         )
+        do {
+            try await sendControlCommand(
+                EqualizerCommands.setPreset(preset, useOneBasedWireIndex: useOneBasedWireIndex)
+            )
+        } catch {
+            awaitingEqualizerAck = previousAwaitingAck
+            updateEqualizer(previousEqualizer)
+            throw error
+        }
     }
 
     public func applyCustomEqualizer(
         bands: [Int],
         useOneBasedWireIndex: Bool = false
     ) async throws {
+        guard currentState.connectionState.isConnected else {
+            throw TransportError.notConnected
+        }
         let normalized = CustomEqualizerProfile.normalizedBands(bands)
-        try await sendControlCommand(EqualizerCommands.setCustomBands(normalized))
-        try await sendControlCommand(
-            EqualizerCommands.setPreset(.custom, useOneBasedWireIndex: useOneBasedWireIndex)
-        )
+        let previousEqualizer = currentState.equalizer
+        let previousAwaitingAck = awaitingEqualizerAck
+        awaitingEqualizerAck = true
         updateEqualizer(
-            currentState.equalizer.updating(
+            previousEqualizer.updating(
                 activePreset: .known(.custom),
                 customBands: .known(normalized),
                 lastDSPCommandAcknowledged: false
             )
         )
+        do {
+            try await sendControlCommand(EqualizerCommands.setCustomBands(normalized))
+            if currentState.equalizer.lastDSPCommandAcknowledged {
+                updateEqualizer(currentState.equalizer.updating(lastDSPCommandAcknowledged: false))
+            }
+            awaitingEqualizerAck = true
+            try await sendControlCommand(
+                EqualizerCommands.setPreset(.custom, useOneBasedWireIndex: useOneBasedWireIndex)
+            )
+        } catch {
+            awaitingEqualizerAck = previousAwaitingAck
+            updateEqualizer(previousEqualizer)
+            throw error
+        }
     }
 
     public func resetEqualizerToDefaults(useOneBasedWireIndex: Bool = false) async throws {
@@ -365,8 +446,16 @@ public actor DeviceMonitor {
         guard currentState.connectionState.isConnected else {
             throw TransportError.notConnected
         }
+        let adapted = SPPMessage(
+            messageId: message.messageId,
+            type: message.type,
+            payload: message.payload,
+            isFragment: message.isFragment,
+            framingMode: negotiatedFramingMode
+        )
         do {
-            _ = try await commandQueue.enqueue(message)
+            _ = try await commandQueue.enqueue(adapted)
+            await logger.log(.debug, category: "Protocol", "TX SPP cmd id=\(adapted.messageId) mode=\(adapted.framingMode) bytes=\(adapted.payload.count)")
         } catch let error as SPPProtocolError {
             switch error {
             case .fotaCommandBlocked, .unsupportedOutgoingMessageId, .payloadTooLarge:
@@ -389,6 +478,12 @@ public actor DeviceMonitor {
                 parser.reset()
             }
             wasConnected = false
+            sentManagerHandshake = false
+            hasQueriedFirmwareCandidates = false
+            awaitingEqualizerAck = false
+            firmwareQueryFallbackTask?.cancel()
+            firmwareQueryFallbackTask = nil
+            negotiatedFramingMode = .standard
             currentFirmwareInfo = .unknown
             publishState(
                 DeviceState(
@@ -456,6 +551,38 @@ public actor DeviceMonitor {
     }
 
     private func handleParsedMessage(_ message: SPPMessage) async {
+        if message.framingMode != negotiatedFramingMode {
+            negotiatedFramingMode = message.framingMode
+            hasQueriedFirmwareCandidates = false
+            await logger.log(.info, category: "Protocol", "Negotiated SPP framing mode: \(message.framingMode)")
+            if currentState.firmwareVersion == .unknown {
+                Task { [weak self] in
+                    await self?.requestFirmwareVersion()
+                }
+            }
+        }
+
+        let isDiagnosticHighlight = message.type == .response
+            || message.messageId == SamsungMessageID.resp.rawValue
+            || message.messageId == SamsungMessageID.noiseControlsUpdate.rawValue
+            || message.messageId == SamsungMessageID.customEqualizeRecv.rawValue
+        if securityMetrics.framesReceived <= 50 || isDiagnosticHighlight {
+            await logger.log(
+                .debug,
+                category: "Protocol",
+                "RX SPP frame id=\(message.messageId) mode=\(message.framingMode) type=\(message.type == .response ? "resp" : "req") bytes=\(message.payload.count)"
+            )
+        }
+
+        // Some SM-R630 builds include an explicit `R630...` firmware string inside unsolicited info frames (e.g., id=33/71/242).
+        if currentState.firmwareVersion == .unknown,
+           (message.messageId == 33 || message.messageId == 71 || message.messageId == 242) {
+            let scanned = DeviceTelemetryDecoder.decodeFirmwareVersion(message.payload, requireModelPrefix: true)
+            if scanned != .unknown {
+                applyFirmwarePayload(message.payload, sourceMessageId: message.messageId)
+            }
+        }
+
         guard let msgId = SamsungMessageID(rawValue: message.messageId) else {
             return
         }
@@ -490,11 +617,36 @@ public actor DeviceMonitor {
 
         case .resp:
             if currentState.equalizer.activePreset != .unknown {
+                awaitingEqualizerAck = false
                 updateEqualizer(currentState.equalizer.updating(lastDSPCommandAcknowledged: true))
             }
 
-        case .debugBuildInfo, .versionInfo:
-            applyFirmwarePayload(message.payload)
+        case .ack:
+            if message.type == .response {
+                await handleUniversalAck(message.payload)
+            }
+
+        case .equalizer, .customEqualizeSend:
+            if message.type == .response {
+                awaitingEqualizerAck = false
+                updateEqualizer(currentState.equalizer.updating(lastDSPCommandAcknowledged: true))
+            }
+
+        case .otherOption:
+            await logger.log(.info, category: "Device", "Earbud touch-and-hold OTHER_OPTION (147) triggered (\(message.payload.count)B)")
+            touchActionContinuation?.yield(.spotify)
+
+        case .debugGetVersion, .debugBuildInfo, .versionInfo:
+            applyFirmwarePayload(message.payload, sourceMessageId: message.messageId)
+
+        case .managerInfo:
+            firmwareQueryFallbackTask?.cancel()
+            firmwareQueryFallbackTask = nil
+            if currentState.firmwareVersion == .unknown && !hasQueriedFirmwareCandidates {
+                Task { [weak self] in
+                    await self?.sendFirmwareQueriesIfNeeded()
+                }
+            }
 
         default:
             break
@@ -504,6 +656,9 @@ public actor DeviceMonitor {
     private func applyStatusTelemetry(_ decoded: DecodedStatusTelemetry) {
         let nextEqualizer: EqualizerState
         if let preset = decoded.equalizerPreset {
+            if preset != .unknown {
+                awaitingEqualizerAck = false
+            }
             nextEqualizer = currentState.equalizer.updating(
                 activePreset: preset,
                 lastDSPCommandAcknowledged: preset != .unknown
@@ -536,6 +691,7 @@ public actor DeviceMonitor {
             }
             return
         }
+        awaitingEqualizerAck = false
         updateEqualizer(
             currentState.equalizer.updating(
                 customBands: .known(decoded.customBands),
@@ -545,8 +701,14 @@ public actor DeviceMonitor {
         )
     }
 
-    private func applyFirmwarePayload(_ payload: Data) {
+    private func applyFirmwarePayload(_ payload: Data, sourceMessageId: UInt8? = nil) {
         let decodedVersion = DeviceTelemetryDecoder.decodeFirmwareVersion(payload)
+        if decodedVersion == .unknown, let sourceMessageId {
+            let hexPreview = payload.prefix(32).map { String(format: "%02X", $0) }.joined(separator: " ")
+            Task { [logger] in
+                await logger.log(.debug, category: "Device", "Firmware payload id=\(sourceMessageId) (\(payload.count)B) undecoded hex=\(hexPreview)")
+            }
+        }
         currentFirmwareInfo = firmwareService.evaluate(installedVersion: decodedVersion)
         publishState(
             DeviceState(
@@ -635,6 +797,51 @@ public actor DeviceMonitor {
                 findMy: findMy
             )
         )
+    }
+
+    private func handleUniversalAck(_ payload: Data) async {
+        if payload.count <= 4 {
+            let hex = payload.map { String(format: "%02X", $0) }.joined(separator: " ")
+            await logger.log(.debug, category: "Protocol", "RX SPP ack id=66 payload=\(hex)")
+        }
+
+        if payload.count >= 2 {
+            let start = payload.startIndex
+            let acknowledgedId = payload[start]
+            let acknowledgedValue = payload[start + 1]
+
+            if let targetCmd = SamsungMessageID(rawValue: acknowledgedId) {
+                switch targetCmd {
+                case .equalizer:
+                    if let confirmedPreset = EqualizerPreset(rawValue: acknowledgedValue) {
+                        awaitingEqualizerAck = false
+                        updateEqualizer(
+                            currentState.equalizer.updating(
+                                activePreset: .known(confirmedPreset),
+                                lastDSPCommandAcknowledged: true
+                            )
+                        )
+                        return
+                    }
+                case .noiseControls:
+                    if let confirmedMode = NoiseControlMode(rawValue: acknowledgedValue) {
+                        updateNoiseControl(currentState.noiseControl.updating(mode: .known(confirmedMode)))
+                    }
+                case .noiseReductionLevel:
+                    let level = NoiseControlCommands.clamp(Int(acknowledgedValue), to: NoiseControlSettings.ancLevelRange)
+                    updateNoiseControl(currentState.noiseControl.updating(ancLevel: .known(level)))
+                case .setAncWithOneEarbud:
+                    updateNoiseControl(currentState.noiseControl.updating(noiseControlsWithOneEarbud: .known(acknowledgedValue != 0)))
+                default:
+                    break
+                }
+            }
+        }
+
+        if awaitingEqualizerAck, currentState.equalizer.activePreset != .unknown {
+            awaitingEqualizerAck = false
+            updateEqualizer(currentState.equalizer.updating(lastDSPCommandAcknowledged: true))
+        }
     }
 
     private func publishState(_ newState: DeviceState) {

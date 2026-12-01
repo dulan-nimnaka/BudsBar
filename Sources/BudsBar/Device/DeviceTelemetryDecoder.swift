@@ -310,23 +310,62 @@ public enum DeviceTelemetryDecoder: Sendable {
         )
     }
 
-    /// Decodes read-only firmware version strings from `DEBUG_BUILD_INFO` (40) or `VERSION_INFO` (99).
-    public static func decodeFirmwareVersion(_ payload: Data) -> TelemetryValue<String> {
+    /// Decodes read-only firmware version strings from `DEBUG_BUILD_INFO` (40), `VERSION_INFO` (99),
+    /// or `DEBUG_GET_VERSION` (36). Checks for an explicit `R630...` firmware build identifier first;
+    /// when `requireModelPrefix` is `false` (dedicated firmware opcodes), falls back to clean null-terminated ASCII.
+    public static func decodeFirmwareVersion(
+        _ payload: Data,
+        requireModelPrefix: Bool = false
+    ) -> TelemetryValue<String> {
         guard !payload.isEmpty else { return .unknown }
 
+        // 1. Prefer an explicit Galaxy Buds3 Pro (`R630...`) build string anywhere in the payload.
+        let asciiRuns = extractPrintableASCIIRuns(from: payload)
+        let pattern = #"R630[A-Za-z0-9]{6,14}"#
+        if let regex = try? NSRegularExpression(pattern: pattern) {
+            for run in asciiRuns {
+                let range = NSRange(run.startIndex..<run.endIndex, in: run)
+                if let match = regex.firstMatch(in: run, options: [], range: range),
+                   let swiftRange = Range(match.range, in: run) {
+                    return .known(String(run[swiftRange]))
+                }
+            }
+        }
+
+        guard !requireModelPrefix else { return .unknown }
+
+        // 2. Dedicated firmware opcodes: accept clean printable null-terminated ASCII (ignoring debug tags like `+EB...`).
         let nonNullBytes = payload.prefix { $0 != 0x00 }
-        guard !nonNullBytes.isEmpty,
-              let rawString = String(data: nonNullBytes, encoding: .utf8) else {
-            return .unknown
+        if !nonNullBytes.isEmpty,
+           let rawString = String(data: nonNullBytes, encoding: .utf8) {
+            let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty,
+               !trimmed.hasPrefix("+"),
+               trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value <= 0x7E }) {
+                return .known(trimmed)
+            }
         }
 
-        let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value <= 0x7E }) else {
-            return .unknown
-        }
+        return .unknown
+    }
 
-        return .known(trimmed)
+    private static func extractPrintableASCIIRuns(from data: Data) -> [String] {
+        var runs: [String] = []
+        var current: [UInt8] = []
+        for byte in data {
+            if byte >= 0x20 && byte <= 0x7E {
+                current.append(byte)
+            } else if !current.isEmpty {
+                if let str = String(bytes: current, encoding: .ascii) {
+                    runs.append(str)
+                }
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty, let str = String(bytes: current, encoding: .ascii) {
+            runs.append(str)
+        }
+        return runs
     }
 
     private static func decodeBatteryPercent(_ raw: UInt8) -> TelemetryValue<Int> {

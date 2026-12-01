@@ -106,10 +106,13 @@ public enum DiagnosticsReportBuilder: Sendable {
             "Malformed Payloads Ignored: \(securityMetrics.malformedPayloads)",
             "Blocked Outgoing Commands: \(securityMetrics.blockedOutgoingCommands)",
             "",
-            "--- Bounded Redacted Logs ---",
-            redactedLogText.isEmpty ? "(No diagnostic log entries recorded yet.)" : redactedLogText
+            "--- Bounded Redacted Logs ---"
         ]
 
-        return lines.map { LogRedactor.sanitize($0) }.joined(separator: "\n")
+        let logLines: [String] = redactedLogText.isEmpty
+            ? ["(No diagnostic log entries recorded yet.)"]
+            : redactedLogText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+
+        return (lines + logLines).map { LogRedactor.sanitize($0) }.joined(separator: "\n")
     }
 }

@@ -151,6 +151,20 @@ struct NoiseControlTests {
         #expect(liveAfterPush.noiseControl.mode == .known(.ambient))
         #expect(liveAfterPush.noiseControl.ancLevel == .known(3))
 
+        // Hardware id=66 ACK reconciles true active mode if earbuds reject an ANC switch (e.g., 1-earbud ANC off -> 78 02).
+        try await monitor.setNoiseControlMode(.anc)
+        #expect(await monitor.snapshotState().noiseControl.mode == .known(.anc))
+        let ackRejectedAnc = try SPPMessageEncoder.encode(
+            SPPMessage(
+                messageId: SamsungMessageID.ack.rawValue,
+                type: .response,
+                payload: Data([SamsungMessageID.noiseControls.rawValue, NoiseControlMode.ambient.rawValue])
+            )
+        )
+        await transport.simulateIncomingData(ackRejectedAnc)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await monitor.snapshotState().noiseControl.mode == .known(.ambient))
+
         // Disconnect must reset noiseControl back to .unknown
         await btManager.disconnect()
         try await Task.sleep(for: .milliseconds(30))

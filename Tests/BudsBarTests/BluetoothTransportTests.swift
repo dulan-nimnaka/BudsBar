@@ -163,4 +163,62 @@ struct BluetoothTransportTests {
 
         await manager.stop()
     }
+
+    @Test("DeviceDiscovery deduplicates duplicate paired entries and BluetoothManager preserves connecting state during refresh")
+    func discoveryDedupAndRefreshPreservesConnectingState() async throws {
+        let disconnectedPrimary = DiscoveredBluetoothDevice(
+            name: "Buds3 Pro",
+            address: "AA:BB:CC:DD:EE:FF",
+            model: .galaxyBuds3Pro,
+            isConnected: false
+        )
+        let connectedPrimaryDuplicate = DiscoveredBluetoothDevice(
+            name: "Dulan's Buds3 Pro",
+            address: "aa:bb:cc:dd:ee:ff",
+            model: .galaxyBuds3Pro,
+            isConnected: true
+        )
+        let secondaryPair = DiscoveredBluetoothDevice(
+            name: "Work Buds3 Pro",
+            address: "11:22:33:44:55:66",
+            model: .galaxyBuds3Pro,
+            isConnected: false
+        )
+        let discovery = MockDeviceDiscovery(
+            status: .authorized,
+            devices: [secondaryPair, disconnectedPrimary, connectedPrimaryDuplicate]
+        )
+
+        let filtered = await discovery.pairedBuds3ProDevices()
+        #expect(filtered.count == 2)
+        #expect(filtered.first?.id == "aa:bb:cc:dd:ee:ff")
+        #expect(filtered.first?.isConnected == true)
+
+        let transport = MockBluetoothTransport()
+        await transport.setConnectDelay(.milliseconds(120))
+        let manager = BluetoothManager(
+            discovery: discovery,
+            transport: transport,
+            logger: DiagnosticsLogger(),
+            connectionPolicy: ConnectionPolicy(attemptTimeout: .milliseconds(500), maxRetryAttempts: 0, retryBaseDelay: .milliseconds(10))
+        )
+
+        let connectTask = Task {
+            try await manager.connect(to: connectedPrimaryDuplicate)
+        }
+        try await Task.sleep(for: .milliseconds(25))
+
+        // Refreshing paired devices while connecting must NOT clobber `.connecting` back to `.disconnected`.
+        _ = await manager.refreshPairedDevices()
+        let midConnectState = await manager.snapshotState().connectionState
+        if case .connecting = midConnectState {
+            // Expected
+        } else {
+            Issue.record("Expected .connecting state to be preserved during refresh, got \(midConnectState)")
+        }
+
+        try await connectTask.value
+        #expect(await manager.snapshotState().connectionState.isConnected)
+        await manager.stop()
+    }
 }

@@ -140,4 +140,70 @@ struct EqualizerTests {
         await monitor.stop()
         await btManager.stop()
     }
+
+    @Test("DeviceMonitor confirms direct EQUALIZER and CUSTOM_EQUALIZE_SEND response frames")
+    func deviceMonitorConfirmsDirectEqualizerResponses() async throws {
+        let transport = MockBluetoothTransport()
+        let buds = DiscoveredBluetoothDevice(
+            name: "Galaxy Buds3 Pro (1A2B)",
+            address: "AA:BB:CC:DD:EE:FF",
+            model: .galaxyBuds3Pro,
+            isConnected: false
+        )
+        let btManager = BluetoothManager(
+            discovery: MockDeviceDiscovery(status: .authorized, devices: [buds]),
+            transport: transport,
+            logger: DiagnosticsLogger(),
+            connectionPolicy: ConnectionPolicy(attemptTimeout: .milliseconds(80), maxRetryAttempts: 0, retryBaseDelay: .milliseconds(10))
+        )
+        let monitor = DeviceMonitor(
+            bluetoothManager: btManager,
+            logger: DiagnosticsLogger(),
+            commandTimeout: .milliseconds(80)
+        )
+
+        await monitor.start()
+        try await btManager.connect(to: buds)
+        try await Task.sleep(for: .milliseconds(20))
+
+        try await monitor.setEqualizerPreset(.bassBoost)
+        #expect(await !monitor.snapshotState().equalizer.lastDSPCommandAcknowledged)
+
+        let directEqResp = try SPPMessageEncoder.encode(
+            SPPMessage(messageId: SamsungMessageID.equalizer.rawValue, type: .response, payload: Data([0]))
+        )
+        await transport.simulateIncomingData(directEqResp)
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(await monitor.snapshotState().equalizer.lastDSPCommandAcknowledged)
+
+        try await monitor.applyCustomEqualizer(bands: [3, 2, 1, 0, -1, 0, 1, 2, 3])
+        #expect(await !monitor.snapshotState().equalizer.lastDSPCommandAcknowledged)
+
+        let directCustomResp = try SPPMessageEncoder.encode(
+            SPPMessage(messageId: SamsungMessageID.customEqualizeSend.rawValue, type: .response, payload: Data([0]))
+        )
+        await transport.simulateIncomingData(directCustomResp)
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(await monitor.snapshotState().equalizer.lastDSPCommandAcknowledged)
+
+        // Live SM-R630 hardware ack id=66 (0x42) confirms pending EQ command while blocked outgoing.
+        #expect(!SamsungProtocolValidator.allowedOutgoingMessageIDs.contains(SamsungMessageID.ack.rawValue))
+        try await monitor.setEqualizerPreset(.dynamic)
+        #expect(await !monitor.snapshotState().equalizer.lastDSPCommandAcknowledged)
+
+        let universalAck = try SPPMessageEncoder.encode(
+            SPPMessage(
+                messageId: SamsungMessageID.ack.rawValue,
+                type: .response,
+                payload: Data([SamsungMessageID.equalizer.rawValue, EqualizerPreset.dynamic.rawValue])
+            )
+        )
+        await transport.simulateIncomingData(universalAck)
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(await monitor.snapshotState().equalizer.activePreset == .known(.dynamic))
+        #expect(await monitor.snapshotState().equalizer.lastDSPCommandAcknowledged)
+
+        await monitor.stop()
+        await btManager.stop()
+    }
 }

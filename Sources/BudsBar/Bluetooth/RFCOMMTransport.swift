@@ -164,18 +164,23 @@ private final class RFCOMMStateBox: NSObject, IOBluetoothRFCOMMChannelDelegate, 
         continuation?.yield(.stateChanged(.connecting(deviceName: displayName)))
 
         if !btDevice.isConnected() {
-            let openStatus = btDevice.openConnection()
+            // Use an 8-second page timeout instead of macOS's 20-second default openConnection()
+            // so unreachable/closed-case earbuds fail fast with a clear timeout.
+            let openStatus = btDevice.openConnection(nil, withPageTimeout: 8000, authenticationRequired: false)
             if openStatus != kIOReturnSuccess {
                 throw mapIOReturn(openStatus, context: "openConnection")
             }
         }
 
-        // Refresh SDP records if none are cached locally.
-        if btDevice.services == nil || (btDevice.services?.isEmpty ?? true) {
+        // Resolve Samsung SPP channel from cached SDP records first; if absent (e.g., only A2DP/HFP cached),
+        // force a fresh SDP query and resolve again.
+        var resolvedChannelID = resolveRFCOMMChannelID(on: btDevice, candidateUUIDs: serviceUUIDs)
+        if resolvedChannelID == nil {
             _ = btDevice.performSDPQuery(nil)
+            resolvedChannelID = resolveRFCOMMChannelID(on: btDevice, candidateUUIDs: serviceUUIDs)
         }
 
-        guard let channelID = resolveRFCOMMChannelID(on: btDevice, candidateUUIDs: serviceUUIDs) else {
+        guard let channelID = resolvedChannelID else {
             throw TransportError.serviceNotFound
         }
 
@@ -262,7 +267,11 @@ private final class RFCOMMStateBox: NSObject, IOBluetoothRFCOMMChannelDelegate, 
         if status == kIOReturnBusy || status == kIOReturnExclusiveAccess {
             return .channelBusy
         }
-        return .connectionFailed("\(context) failed (IOReturn \(status))")
+        if status == kIOReturnTimeout || status == kIOReturnNotResponding {
+            return .timeout
+        }
+        let hex = String(UInt32(bitPattern: status), radix: 16, uppercase: true)
+        return .connectionFailed("\(context) failed (IOReturn 0x\(hex))")
     }
 
     // MARK: - IOBluetoothRFCOMMChannelDelegate

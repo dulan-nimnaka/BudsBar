@@ -7,6 +7,7 @@ public enum SamsungMessageID: UInt8, Sendable, Equatable, CaseIterable {
     case debugGetVersion = 36
     case debugBuildInfo = 40
     case debugSerialNumber = 41
+    case ack = 66
     case resp = 81
     case statusUpdated = 96
     case extendedStatusUpdated = 97
@@ -35,6 +36,7 @@ public enum SamsungMessageID: UInt8, Sendable, Equatable, CaseIterable {
     case setTouchAndHoldNoiseControls = 121
     case lockTouchpad = 144
     case setTouchpadOption = 146
+    case otherOption = 147
     case setSeamlessConnection = 175
 
     // Find My Earbuds

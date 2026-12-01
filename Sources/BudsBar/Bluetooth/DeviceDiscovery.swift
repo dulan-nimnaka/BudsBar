@@ -64,7 +64,23 @@ public protocol DeviceDiscoveryProtocol: Sendable {
 
 public extension DeviceDiscoveryProtocol {
     func pairedBuds3ProDevices() async -> [DiscoveredBluetoothDevice] {
-        await pairedDevices().filter(\.isSupportedBuds3Pro)
+        let supported = await pairedDevices().filter(\.isSupportedBuds3Pro)
+        var deduplicated: [String: DiscoveredBluetoothDevice] = [:]
+        for device in supported {
+            if let existing = deduplicated[device.id] {
+                if !existing.isConnected && device.isConnected {
+                    deduplicated[device.id] = device
+                }
+            } else {
+                deduplicated[device.id] = device
+            }
+        }
+        return deduplicated.values.sorted { lhs, rhs in
+            if lhs.isConnected != rhs.isConnected {
+                return lhs.isConnected && !rhs.isConnected
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
     }
 }
 
