@@ -8,12 +8,15 @@ public enum EarbudControlError: Error, Sendable, Equatable {
 /// Pure Swift command builders for verified Samsung Galaxy Buds3 Pro (SM-R630)
 /// touch customisation and Find My Earbuds opcodes.
 public enum EarbudControlCommands: Sendable {
-    /// `LOCK_TOUCHPAD` (144): locks (`1`) or unlocks (`0`) earbud touch/pinch gestures.
+    /// `LOCK_TOUCHPAD` (144): SM-R630 uses 7-byte `AdvancedTouchLock`
+    /// `[!lockAll, tap, doubleTap, tripleTap, hold, callDoubleTap, callHold]`.
+    /// Byte 0 is inverted (`0` = lock all, `1` = unlock); bytes 1–6 toggle individual gestures.
     public static func setTouchpadLock(_ locked: Bool) -> SPPMessage {
-        SPPMessage(
+        let value: UInt8 = locked ? 0 : 1
+        return SPPMessage(
             messageId: SamsungMessageID.lockTouchpad.rawValue,
             type: .request,
-            payload: Data([locked ? 1 : 0])
+            payload: Data(repeating: value, count: 7)
         )
     }
 
@@ -22,14 +25,22 @@ public enum EarbudControlCommands: Sendable {
         left: TouchHoldAction,
         right: TouchHoldAction
     ) -> SPPMessage {
+        setTouchHoldActionsRaw(left: left.rawValue, right: right.rawValue)
+    }
+
+    /// `SET_TOUCHPAD_OPTION` (146): sends raw `[left, right]` nibbles so unmapped factory values can be preserved safely.
+    public static func setTouchHoldActionsRaw(
+        left: UInt8,
+        right: UInt8
+    ) -> SPPMessage {
         SPPMessage(
             messageId: SamsungMessageID.setTouchpadOption.rawValue,
             type: .request,
-            payload: Data([left.rawValue, right.rawValue])
+            payload: Data([left, right])
         )
     }
 
-    /// `SET_TOUCH_AND_HOLD_NOISE_CONTROLS` (121): sets per-side noise-control cycle masks `[rightMask, leftMask]`.
+    /// `SET_TOUCH_AND_HOLD_NOISE_CONTROLS` (121): sets per-side noise-control cycle masks `[leftMask, rightMask]`.
     public static func setNoiseControlCycle(
         left: NoiseControlCycleMask,
         right: NoiseControlCycleMask
@@ -37,14 +48,16 @@ public enum EarbudControlCommands: Sendable {
         SPPMessage(
             messageId: SamsungMessageID.setTouchAndHoldNoiseControls.rawValue,
             type: .request,
-            payload: Data([right.rawValue, left.rawValue])
+            payload: Data([left.rawValue, right.rawValue])
         )
     }
 
-    /// `FIND_MY_EARBUDS_START` (160): starts ringing earbuds.
-    public static func startFindMyEarbuds() -> SPPMessage {
-        SPPMessage(
-            messageId: SamsungMessageID.findMyEarbudsStart.rawValue,
+    /// `FIND_MY_EARBUDS_START` (160) or `FIND_MY_EARBUDS_ON_WEARING_START` (166): starts ringing earbuds.
+    /// SM-R630 silently ignores `160` while either earbud reports `.wearing` and requires `166`.
+    public static func startFindMyEarbuds(ringWhileWearing: Bool = false) -> SPPMessage {
+        let messageId: SamsungMessageID = ringWhileWearing ? .findMyEarbudsOnWearingStart : .findMyEarbudsStart
+        return SPPMessage(
+            messageId: messageId.rawValue,
             type: .request,
             payload: Data()
         )

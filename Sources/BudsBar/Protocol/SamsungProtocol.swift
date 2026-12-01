@@ -35,6 +35,7 @@ public enum SamsungMessageID: UInt8, Sendable, Equatable, CaseIterable {
     // Earbud Touch / Pinch Customisation & Multipoint
     case setTouchAndHoldNoiseControls = 121
     case lockTouchpad = 144
+    case touchUpdated = 145
     case setTouchpadOption = 146
     case otherOption = 147
     case setSeamlessConnection = 175
@@ -43,6 +44,7 @@ public enum SamsungMessageID: UInt8, Sendable, Equatable, CaseIterable {
     case findMyEarbudsStart = 160
     case findMyEarbudsStop = 161
     case muteEarbud = 162
+    case findMyEarbudsOnWearingStart = 166
 }
 
 /// Validates outgoing SPP commands against the SM-R630 allow-list and safety gates.
@@ -76,7 +78,8 @@ public enum SamsungProtocolValidator: Sendable {
         SamsungMessageID.setSeamlessConnection.rawValue,
         SamsungMessageID.findMyEarbudsStart.rawValue,
         SamsungMessageID.findMyEarbudsStop.rawValue,
-        SamsungMessageID.muteEarbud.rawValue
+        SamsungMessageID.muteEarbud.rawValue,
+        SamsungMessageID.findMyEarbudsOnWearingStart.rawValue
     ]
 
     public static func validateOutgoing(
