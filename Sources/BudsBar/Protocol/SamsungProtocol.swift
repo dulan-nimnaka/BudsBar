@@ -1,7 +1,7 @@
 import Foundation
 
-/// Verified Samsung Galaxy Buds3 Pro (SM-R630) SPP message identifiers documented in Phase 0.
-/// Never contains invented opcodes or Sony-specific commands.
+/// Verified Samsung Galaxy Buds3 Pro (SM-R630) SPP message identifiers.
+/// Strictly scoped to supported Galaxy Buds3 Pro commands.
 public enum SamsungMessageID: UInt8, Sendable, Equatable, CaseIterable {
     // Status, Identity & Handshake
     case debugGetVersion = 36
