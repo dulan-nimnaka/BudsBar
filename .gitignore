@@ -1,0 +1,36 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Package.resolved
+
+# Xcode & Build Outputs
+DerivedData/
+build/
+dist/
+*.xcuserstate
+xcuserdata/
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM/
+*.app/
+*.dmg
+*.pkg
+*.profdata
+*.xcresult
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Private Internal Project Documentation
+project-private/
