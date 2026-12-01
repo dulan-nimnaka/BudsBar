@@ -8,6 +8,8 @@
     <string>BudsBar</string>
     <key>CFBundleExecutable</key>
     <string>BudsBar</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.budsbar.macos.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
