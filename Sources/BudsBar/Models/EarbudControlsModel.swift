@@ -69,6 +69,8 @@ public struct TouchControlSettings: Sendable, Equatable {
     public let touchpadLocked: TelemetryValue<Bool>
     public let leftTouchHold: TelemetryValue<TouchHoldAction>
     public let rightTouchHold: TelemetryValue<TouchHoldAction>
+    public let rawLeftTouchHoldNibble: UInt8?
+    public let rawRightTouchHoldNibble: UInt8?
     public let leftNoiseCycle: TelemetryValue<NoiseControlCycleMask>
     public let rightNoiseCycle: TelemetryValue<NoiseControlCycleMask>
     public let hasReadExistingSettings: Bool
@@ -77,6 +79,8 @@ public struct TouchControlSettings: Sendable, Equatable {
         touchpadLocked: TelemetryValue<Bool> = .unknown,
         leftTouchHold: TelemetryValue<TouchHoldAction> = .unknown,
         rightTouchHold: TelemetryValue<TouchHoldAction> = .unknown,
+        rawLeftTouchHoldNibble: UInt8? = nil,
+        rawRightTouchHoldNibble: UInt8? = nil,
         leftNoiseCycle: TelemetryValue<NoiseControlCycleMask> = .unknown,
         rightNoiseCycle: TelemetryValue<NoiseControlCycleMask> = .unknown,
         hasReadExistingSettings: Bool = false
@@ -84,6 +88,8 @@ public struct TouchControlSettings: Sendable, Equatable {
         self.touchpadLocked = touchpadLocked
         self.leftTouchHold = leftTouchHold
         self.rightTouchHold = rightTouchHold
+        self.rawLeftTouchHoldNibble = rawLeftTouchHoldNibble ?? leftTouchHold.value?.rawValue
+        self.rawRightTouchHoldNibble = rawRightTouchHoldNibble ?? rightTouchHold.value?.rawValue
         self.leftNoiseCycle = leftNoiseCycle
         self.rightNoiseCycle = rightNoiseCycle
         self.hasReadExistingSettings = hasReadExistingSettings
@@ -95,14 +101,36 @@ public struct TouchControlSettings: Sendable, Equatable {
         touchpadLocked: TelemetryValue<Bool>? = nil,
         leftTouchHold: TelemetryValue<TouchHoldAction>? = nil,
         rightTouchHold: TelemetryValue<TouchHoldAction>? = nil,
+        rawLeftTouchHoldNibble: UInt8?? = nil,
+        rawRightTouchHoldNibble: UInt8?? = nil,
         leftNoiseCycle: TelemetryValue<NoiseControlCycleMask>? = nil,
         rightNoiseCycle: TelemetryValue<NoiseControlCycleMask>? = nil,
         hasReadExistingSettings: Bool? = nil
     ) -> TouchControlSettings {
-        TouchControlSettings(
+        let resolvedLeft = leftTouchHold ?? self.leftTouchHold
+        let resolvedRight = rightTouchHold ?? self.rightTouchHold
+        let resolvedRawLeft: UInt8?
+        if let explicitLeft = rawLeftTouchHoldNibble {
+            resolvedRawLeft = explicitLeft
+        } else if let newLeft = leftTouchHold {
+            resolvedRawLeft = newLeft.value?.rawValue ?? self.rawLeftTouchHoldNibble
+        } else {
+            resolvedRawLeft = self.rawLeftTouchHoldNibble
+        }
+        let resolvedRawRight: UInt8?
+        if let explicitRight = rawRightTouchHoldNibble {
+            resolvedRawRight = explicitRight
+        } else if let newRight = rightTouchHold {
+            resolvedRawRight = newRight.value?.rawValue ?? self.rawRightTouchHoldNibble
+        } else {
+            resolvedRawRight = self.rawRightTouchHoldNibble
+        }
+        return TouchControlSettings(
             touchpadLocked: touchpadLocked ?? self.touchpadLocked,
-            leftTouchHold: leftTouchHold ?? self.leftTouchHold,
-            rightTouchHold: rightTouchHold ?? self.rightTouchHold,
+            leftTouchHold: resolvedLeft,
+            rightTouchHold: resolvedRight,
+            rawLeftTouchHoldNibble: resolvedRawLeft,
+            rawRightTouchHoldNibble: resolvedRawRight,
             leftNoiseCycle: leftNoiseCycle ?? self.leftNoiseCycle,
             rightNoiseCycle: rightNoiseCycle ?? self.rightNoiseCycle,
             hasReadExistingSettings: hasReadExistingSettings ?? self.hasReadExistingSettings

@@ -142,12 +142,23 @@ public enum DeviceTelemetryDecoder: Sendable {
             ? .known((payload[base + 10] & 0x80) == 0)
             : .unknown
 
-        let (leftTouchHold, rightTouchHold): (TelemetryValue<TouchHoldAction>, TelemetryValue<TouchHoldAction>)
+        let (leftTouchHold, rightTouchHold, rawLeftNibble, rawRightNibble): (
+            TelemetryValue<TouchHoldAction>,
+            TelemetryValue<TouchHoldAction>,
+            UInt8?,
+            UInt8?
+        )
         if payload.count > 11 {
             let touchByte = payload[base + 11]
-            leftTouchHold = TouchHoldAction(rawValue: (touchByte & 0xF0) >> 4).map { .known($0) } ?? .unknown
-            rightTouchHold = TouchHoldAction(rawValue: touchByte & 0x0F).map { .known($0) } ?? .unknown
+            let leftNib = (touchByte & 0xF0) >> 4
+            let rightNib = touchByte & 0x0F
+            rawLeftNibble = leftNib
+            rawRightNibble = rightNib
+            leftTouchHold = TouchHoldAction(rawValue: leftNib).map { .known($0) } ?? .unknown
+            rightTouchHold = TouchHoldAction(rawValue: rightNib).map { .known($0) } ?? .unknown
         } else {
+            rawLeftNibble = nil
+            rawRightNibble = nil
             leftTouchHold = .unknown
             rightTouchHold = .unknown
         }
@@ -169,6 +180,8 @@ public enum DeviceTelemetryDecoder: Sendable {
             touchpadLocked: touchpadLocked,
             leftTouchHold: leftTouchHold,
             rightTouchHold: rightTouchHold,
+            rawLeftTouchHoldNibble: rawLeftNibble,
+            rawRightTouchHoldNibble: rawRightNibble,
             leftNoiseCycle: leftNoiseCycle,
             rightNoiseCycle: rightNoiseCycle,
             hasReadExistingSettings: payload.count > 11
@@ -366,6 +379,17 @@ public enum DeviceTelemetryDecoder: Sendable {
             runs.append(str)
         }
         return runs
+    }
+
+    /// Formats a non-identifying 1-line summary of status/control offsets in `EXTENDED_STATUS_UPDATED` (97)
+    /// for redacted diagnostics without exposing identifiers.
+    public static func redactedTouchAndStatusSummary(_ payload: Data) -> String? {
+        guard payload.count >= 8 else { return nil }
+        let base = payload.startIndex
+        func byteHex(_ offset: Int) -> String {
+            payload.count > offset ? String(format: "%02X", payload[base + offset]) : "--"
+        }
+        return "EXT97 bytes=\(payload.count) [6]=\(byteHex(6)) [9]=\(byteHex(9)) [10]=\(byteHex(10)) [11]=\(byteHex(11)) [12]=\(byteHex(12)) [21]=\(byteHex(21)) [24]=\(byteHex(24)) [28]=\(byteHex(28)) [42]=\(byteHex(42))"
     }
 
     private static func decodeBatteryPercent(_ raw: UInt8) -> TelemetryValue<Int> {

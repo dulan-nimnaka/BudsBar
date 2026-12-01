@@ -39,14 +39,28 @@ struct EarbudControlsTests {
 
     @Test("EarbudControlCommands encode valid payloads and pass outgoing validator")
     func earbudControlCommandsValidate() throws {
-        try SamsungProtocolValidator.validateOutgoing(EarbudControlCommands.setTouchpadLock(true))
+        let lockCmd = EarbudControlCommands.setTouchpadLock(true)
+        let unlockCmd = EarbudControlCommands.setTouchpadLock(false)
+        #expect(lockCmd.payload == Data(repeating: 0, count: 7))
+        #expect(unlockCmd.payload == Data(repeating: 1, count: 7))
+        try SamsungProtocolValidator.validateOutgoing(lockCmd)
+        try SamsungProtocolValidator.validateOutgoing(unlockCmd)
+
         try SamsungProtocolValidator.validateOutgoing(
             EarbudControlCommands.setTouchHoldActions(left: .volume, right: .noiseControl)
         )
-        try SamsungProtocolValidator.validateOutgoing(
-            EarbudControlCommands.setNoiseControlCycle(left: .ancAndAmbient, right: .allModes)
-        )
-        try SamsungProtocolValidator.validateOutgoing(EarbudControlCommands.startFindMyEarbuds())
+
+        let cycleCmd = EarbudControlCommands.setNoiseControlCycle(left: .ancAndAmbient, right: .allModes)
+        #expect(cycleCmd.payload == Data([NoiseControlCycleMask.ancAndAmbient.rawValue, NoiseControlCycleMask.allModes.rawValue]))
+        try SamsungProtocolValidator.validateOutgoing(cycleCmd)
+
+        let findIdleCmd = EarbudControlCommands.startFindMyEarbuds(ringWhileWearing: false)
+        let findWearingCmd = EarbudControlCommands.startFindMyEarbuds(ringWhileWearing: true)
+        #expect(findIdleCmd.messageId == SamsungMessageID.findMyEarbudsStart.rawValue)
+        #expect(findWearingCmd.messageId == SamsungMessageID.findMyEarbudsOnWearingStart.rawValue)
+        try SamsungProtocolValidator.validateOutgoing(findIdleCmd)
+        try SamsungProtocolValidator.validateOutgoing(findWearingCmd)
+
         try SamsungProtocolValidator.validateOutgoing(EarbudControlCommands.stopFindMyEarbuds())
         try SamsungProtocolValidator.validateOutgoing(
             EarbudControlCommands.muteEarbuds(leftMuted: false, rightMuted: true)
@@ -200,6 +214,133 @@ struct EarbudControlsTests {
         #expect(parsed.contains { $0.messageId == SamsungMessageID.muteEarbud.rawValue && $0.payload == Data([0, 1]) })
         #expect(parsed.contains { $0.messageId == SamsungMessageID.muteEarbud.rawValue && $0.payload == Data([1, 0]) })
         #expect(parsed.contains { $0.messageId == SamsungMessageID.findMyEarbudsStop.rawValue })
+
+        // Incoming FIND_MY_EARBUDS_STOP (161) stops ringing indicator cleanly
+        try await monitor.startFindMyEarbuds(target: .both)
+        #expect(await monitor.snapshotState().findMy.isRinging)
+        let incomingStop = try SPPMessageEncoder.encode(
+            SPPMessage(messageId: SamsungMessageID.findMyEarbudsStop.rawValue, type: .request, payload: Data())
+        )
+        await transport.simulateIncomingData(incomingStop)
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(await !monitor.snapshotState().findMy.isRinging)
+
+        // When either earbud reports .wearing ([6] = 0x12), Find My must send id=166 (on-wearing start)
+        var wearingExt = Data(repeating: 0, count: 57)
+        wearingExt[0] = 2
+        wearingExt[2] = 90
+        wearingExt[3] = 90
+        wearingExt[6] = 0x12 // Left=wearing(1), Right=notWearing(2)
+        wearingExt[7] = 80
+        let wearingFrame = try SPPMessageEncoder.encode(
+            SPPMessage(messageId: SamsungMessageID.extendedStatusUpdated.rawValue, type: .request, payload: wearingExt)
+        )
+        await transport.simulateIncomingData(wearingFrame)
+        try await Task.sleep(for: .milliseconds(25))
+        try await monitor.startFindMyEarbuds(target: .both)
+        let sentAfterWearing = await transport.sentPayloads
+        var wearingParser = SPPMessageParser()
+        let parsedAfterWearing = sentAfterWearing.flatMap { wearingParser.append($0).messages }
+        #expect(parsedAfterWearing.contains { $0.messageId == SamsungMessageID.findMyEarbudsOnWearingStart.rawValue })
+
+        await monitor.stop()
+        await btManager.stop()
+    }
+
+    @Test("DeviceMonitor preserves unmapped opposite-side touch nibble and reconciles id=66 90/92 ACKs")
+    func deviceMonitorPreservesRawOppositeNibbleAndReconcilesTouchAcks() async throws {
+        let transport = MockBluetoothTransport()
+        let buds = DiscoveredBluetoothDevice(
+            name: "Galaxy Buds3 Pro (1A2B)",
+            address: "AA:BB:CC:DD:EE:FF",
+            model: .galaxyBuds3Pro,
+            isConnected: false
+        )
+        let btManager = BluetoothManager(
+            discovery: MockDeviceDiscovery(status: .authorized, devices: [buds]),
+            transport: transport,
+            logger: DiagnosticsLogger(),
+            connectionPolicy: ConnectionPolicy(attemptTimeout: .milliseconds(80), maxRetryAttempts: 0, retryBaseDelay: .milliseconds(10))
+        )
+        let monitor = DeviceMonitor(
+            bluetoothManager: btManager,
+            logger: DiagnosticsLogger(),
+            commandTimeout: .milliseconds(80)
+        )
+
+        await monitor.start()
+        try await btManager.connect(to: buds)
+        try await Task.sleep(for: .milliseconds(20))
+
+        // Unmapped Right nibble (5) alongside Left=Spotify(4) -> 0x45
+        var extPayload = Data(repeating: 0, count: 57)
+        extPayload[0] = 2
+        extPayload[2] = 85
+        extPayload[3] = 85
+        extPayload[6] = 0x22
+        extPayload[7] = 70
+        extPayload[10] = 0x80 // unlocked
+        extPayload[11] = 0x45 // L=spotify(4), R=unmapped(5)
+
+        let extFrame = try SPPMessageEncoder.encode(
+            SPPMessage(
+                messageId: SamsungMessageID.extendedStatusUpdated.rawValue,
+                type: .response,
+                payload: extPayload
+            )
+        )
+        await transport.simulateIncomingData(extFrame)
+        try await Task.sleep(for: .milliseconds(25))
+
+        // Changing Left to .volume (3) must preserve raw Right=5 instead of silently throwing
+        try await monitor.setLeftTouchHoldAction(.volume)
+
+        // Locking / unlocking sends SM-R630 7-byte AdvancedTouchLock payloads
+        try await monitor.setTouchpadLock(true)
+        try await monitor.setTouchpadLock(false)
+
+        let sentRaw = await transport.sentPayloads
+        var parser = SPPMessageParser()
+        let parsed = sentRaw.flatMap { parser.append($0).messages }
+        #expect(parsed.contains {
+            $0.messageId == SamsungMessageID.setTouchpadOption.rawValue
+                && $0.payload == Data([TouchHoldAction.volume.rawValue, 5])
+        })
+        #expect(parsed.contains {
+            $0.messageId == SamsungMessageID.lockTouchpad.rawValue
+                && $0.payload == Data(repeating: 0, count: 7)
+        })
+        #expect(parsed.contains {
+            $0.messageId == SamsungMessageID.lockTouchpad.rawValue
+                && $0.payload == Data(repeating: 1, count: 7)
+        })
+
+        // Hardware id=66 90 00... (byte 0 = !lockAll = 0) locks; 90 01... unlocks
+        let lockAck = try SPPMessageEncoder.encode(
+            SPPMessage(
+                messageId: SamsungMessageID.ack.rawValue,
+                type: .response,
+                payload: Data([0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+            )
+        )
+        await transport.simulateIncomingData(lockAck)
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(await monitor.snapshotState().touchControls.touchpadLocked == .known(true))
+
+        let unlockAck = try SPPMessageEncoder.encode(
+            SPPMessage(
+                messageId: SamsungMessageID.ack.rawValue,
+                type: .response,
+                payload: Data([0x90, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01])
+            )
+        )
+        await transport.simulateIncomingData(unlockAck)
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(await monitor.snapshotState().touchControls.touchpadLocked == .known(false))
+
+        // Redacted summary formats non-identifying control bytes
+        let summary = DeviceTelemetryDecoder.redactedTouchAndStatusSummary(extPayload)
+        #expect(summary?.contains("[10]=80 [11]=45") == true)
 
         await monitor.stop()
         await btManager.stop()

@@ -19,6 +19,7 @@ public actor DeviceMonitor {
     private var sentManagerHandshake: Bool = false
     private var hasQueriedFirmwareCandidates: Bool = false
     private var awaitingEqualizerAck: Bool = false
+    private var lastLoggedExtendedStatusSummary: String?
     private var firmwareQueryFallbackTask: Task<Void, Never>?
     private var stateContinuation: AsyncStream<DeviceState>.Continuation?
     private var touchActionContinuation: AsyncStream<TouchHoldAction>.Continuation?
@@ -97,6 +98,7 @@ public actor DeviceMonitor {
         sentManagerHandshake = false
         hasQueriedFirmwareCandidates = false
         awaitingEqualizerAck = false
+        lastLoggedExtendedStatusSummary = nil
         negotiatedFramingMode = .standard
         currentFirmwareInfo = .unknown
         publishState(.initial)
@@ -340,16 +342,22 @@ public actor DeviceMonitor {
             throw TransportError.notConnected
         }
         guard currentState.touchControls.hasReadExistingSettings,
-              let currentRight = currentState.touchControls.rightTouchHold.value else {
+              let currentRightRaw = currentState.touchControls.rightTouchHold.value?.rawValue
+                ?? currentState.touchControls.rawRightTouchHoldNibble else {
             throw EarbudControlError.existingSettingsNotRead
         }
         if currentState.touchControls.leftTouchHold == .known(action) {
             return
         }
         try await sendControlCommand(
-            EarbudControlCommands.setTouchHoldActions(left: action, right: currentRight)
+            EarbudControlCommands.setTouchHoldActionsRaw(left: action.rawValue, right: currentRightRaw)
         )
-        updateTouchControls(currentState.touchControls.updating(leftTouchHold: .known(action)))
+        updateTouchControls(
+            currentState.touchControls.updating(
+                leftTouchHold: .known(action),
+                rawLeftTouchHoldNibble: .some(action.rawValue)
+            )
+        )
     }
 
     /// Updates right earbud touch-and-hold while preserving the existing left earbud setting (`REQ-007`).
@@ -358,16 +366,22 @@ public actor DeviceMonitor {
             throw TransportError.notConnected
         }
         guard currentState.touchControls.hasReadExistingSettings,
-              let currentLeft = currentState.touchControls.leftTouchHold.value else {
+              let currentLeftRaw = currentState.touchControls.leftTouchHold.value?.rawValue
+                ?? currentState.touchControls.rawLeftTouchHoldNibble else {
             throw EarbudControlError.existingSettingsNotRead
         }
         if currentState.touchControls.rightTouchHold == .known(action) {
             return
         }
         try await sendControlCommand(
-            EarbudControlCommands.setTouchHoldActions(left: currentLeft, right: action)
+            EarbudControlCommands.setTouchHoldActionsRaw(left: currentLeftRaw, right: action.rawValue)
         )
-        updateTouchControls(currentState.touchControls.updating(rightTouchHold: .known(action)))
+        updateTouchControls(
+            currentState.touchControls.updating(
+                rightTouchHold: .known(action),
+                rawRightTouchHoldNibble: .some(action.rawValue)
+            )
+        )
     }
 
     public func setNoiseControlCycle(
@@ -425,7 +439,9 @@ public actor DeviceMonitor {
     // MARK: - Find My Earbuds (Phase 7)
 
     public func startFindMyEarbuds(target: FindMyTarget) async throws {
-        try await sendControlCommand(EarbudControlCommands.startFindMyEarbuds())
+        let isWearingAny = currentState.leftPlacement == .wearing
+            || currentState.rightPlacement == .wearing
+        try await sendControlCommand(EarbudControlCommands.startFindMyEarbuds(ringWhileWearing: isWearingAny))
         switch target {
         case .left:
             try await sendControlCommand(EarbudControlCommands.muteEarbuds(leftMuted: false, rightMuted: true))
@@ -455,7 +471,26 @@ public actor DeviceMonitor {
         )
         do {
             _ = try await commandQueue.enqueue(adapted)
-            await logger.log(.debug, category: "Protocol", "TX SPP cmd id=\(adapted.messageId) mode=\(adapted.framingMode) bytes=\(adapted.payload.count)")
+            let loggedCommandIds: Set<UInt8> = [
+                SamsungMessageID.noiseControls.rawValue,
+                SamsungMessageID.setTouchAndHoldNoiseControls.rawValue,
+                SamsungMessageID.noiseReductionLevel.rawValue,
+                SamsungMessageID.equalizer.rawValue,
+                SamsungMessageID.lockTouchpad.rawValue,
+                SamsungMessageID.setTouchpadOption.rawValue,
+                SamsungMessageID.findMyEarbudsStart.rawValue,
+                SamsungMessageID.findMyEarbudsStop.rawValue,
+                SamsungMessageID.muteEarbud.rawValue,
+                SamsungMessageID.findMyEarbudsOnWearingStart.rawValue
+            ]
+            if loggedCommandIds.contains(adapted.messageId),
+               !adapted.payload.isEmpty,
+               adapted.payload.count <= 8 {
+                let hex = adapted.payload.map { String(format: "%02X", $0) }.joined(separator: " ")
+                await logger.log(.debug, category: "Protocol", "TX SPP cmd id=\(adapted.messageId) mode=\(adapted.framingMode) bytes=\(adapted.payload.count) payload=\(hex)")
+            } else {
+                await logger.log(.debug, category: "Protocol", "TX SPP cmd id=\(adapted.messageId) mode=\(adapted.framingMode) bytes=\(adapted.payload.count)")
+            }
         } catch let error as SPPProtocolError {
             switch error {
             case .fotaCommandBlocked, .unsupportedOutgoingMessageId, .payloadTooLarge:
@@ -481,6 +516,7 @@ public actor DeviceMonitor {
             sentManagerHandshake = false
             hasQueriedFirmwareCandidates = false
             awaitingEqualizerAck = false
+            lastLoggedExtendedStatusSummary = nil
             firmwareQueryFallbackTask?.cancel()
             firmwareQueryFallbackTask = nil
             negotiatedFramingMode = .standard
@@ -566,6 +602,8 @@ public actor DeviceMonitor {
             || message.messageId == SamsungMessageID.resp.rawValue
             || message.messageId == SamsungMessageID.noiseControlsUpdate.rawValue
             || message.messageId == SamsungMessageID.customEqualizeRecv.rawValue
+            || message.messageId == SamsungMessageID.touchUpdated.rawValue
+            || message.messageId == SamsungMessageID.findMyEarbudsStop.rawValue
         if securityMetrics.framesReceived <= 50 || isDiagnosticHighlight {
             await logger.log(
                 .debug,
@@ -598,6 +636,11 @@ public actor DeviceMonitor {
 
         case .extendedStatusUpdated:
             if let decoded = DeviceTelemetryDecoder.decodeExtendedStatusUpdated(message.payload) {
+                if let summary = DeviceTelemetryDecoder.redactedTouchAndStatusSummary(message.payload),
+                   summary != lastLoggedExtendedStatusSummary {
+                    lastLoggedExtendedStatusSummary = summary
+                    await logger.log(.debug, category: "Protocol", summary)
+                }
                 applyStatusTelemetry(decoded)
             } else {
                 securityMetrics.malformedPayloads += 1
@@ -632,9 +675,16 @@ public actor DeviceMonitor {
                 updateEqualizer(currentState.equalizer.updating(lastDSPCommandAcknowledged: true))
             }
 
+        case .touchUpdated:
+            let hex = message.payload.prefix(8).map { String(format: "%02X", $0) }.joined(separator: " ")
+            await logger.log(.debug, category: "Protocol", "RX TOUCH_UPDATED (145) payload=\(hex)")
+
         case .otherOption:
             await logger.log(.info, category: "Device", "Earbud touch-and-hold OTHER_OPTION (147) triggered (\(message.payload.count)B)")
             touchActionContinuation?.yield(.spotify)
+
+        case .findMyEarbudsStop:
+            updateFindMy(.idle)
 
         case .debugGetVersion, .debugBuildInfo, .versionInfo:
             applyFirmwarePayload(message.payload, sourceMessageId: message.messageId)
@@ -800,7 +850,7 @@ public actor DeviceMonitor {
     }
 
     private func handleUniversalAck(_ payload: Data) async {
-        if payload.count <= 4 {
+        if payload.count <= 16 {
             let hex = payload.map { String(format: "%02X", $0) }.joined(separator: " ")
             await logger.log(.debug, category: "Protocol", "RX SPP ack id=66 payload=\(hex)")
         }
@@ -832,6 +882,22 @@ public actor DeviceMonitor {
                     updateNoiseControl(currentState.noiseControl.updating(ancLevel: .known(level)))
                 case .setAncWithOneEarbud:
                     updateNoiseControl(currentState.noiseControl.updating(noiseControlsWithOneEarbud: .known(acknowledgedValue != 0)))
+                case .lockTouchpad:
+                    // SM-R630 LOCK_TOUCHPAD byte 0 is !lockAll (`0` = locked, `1` = unlocked).
+                    updateTouchControls(currentState.touchControls.updating(touchpadLocked: .known(acknowledgedValue == 0)))
+                case .setTouchpadOption:
+                    if payload.count >= 3 {
+                        let leftRaw = acknowledgedValue
+                        let rightRaw = payload[start + 2]
+                        updateTouchControls(
+                            currentState.touchControls.updating(
+                                leftTouchHold: TouchHoldAction(rawValue: leftRaw).map { .known($0) } ?? .unknown,
+                                rightTouchHold: TouchHoldAction(rawValue: rightRaw).map { .known($0) } ?? .unknown,
+                                rawLeftTouchHoldNibble: .some(leftRaw),
+                                rawRightTouchHoldNibble: .some(rightRaw)
+                            )
+                        )
+                    }
                 default:
                     break
                 }

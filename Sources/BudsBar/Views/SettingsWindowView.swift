@@ -481,30 +481,38 @@ struct SettingsWindowView: View {
                     HStack {
                         Text("Left Earbud Touch & Hold")
                         Spacer()
-                        Picker("Left Touch & Hold", selection: Binding(
-                            get: { touch.leftTouchHold.value ?? .noiseControl },
-                            set: { store.setLeftTouchHoldAction($0) }
+                        Picker("Left Touch & Hold", selection: Binding<TouchHoldAction?>(
+                            get: { touch.leftTouchHold.value },
+                            set: { if let selected = $0 { store.setLeftTouchHoldAction(selected) } }
                         )) {
+                            if touch.leftTouchHold.value == nil {
+                                Text(touch.rawLeftTouchHoldNibble.map { "Unmapped (Code \($0))" } ?? "Unknown")
+                                    .tag(TouchHoldAction?.none)
+                            }
                             ForEach(TouchHoldAction.allCases) { action in
-                                Text(action.displayName).tag(action)
+                                Text(action.displayName).tag(Optional(action))
                             }
                         }
-                        .frame(width: 190)
+                        .frame(width: 210)
                         .disabled(!readyToEdit)
                     }
 
                     HStack {
                         Text("Right Earbud Touch & Hold")
                         Spacer()
-                        Picker("Right Touch & Hold", selection: Binding(
-                            get: { touch.rightTouchHold.value ?? .noiseControl },
-                            set: { store.setRightTouchHoldAction($0) }
+                        Picker("Right Touch & Hold", selection: Binding<TouchHoldAction?>(
+                            get: { touch.rightTouchHold.value },
+                            set: { if let selected = $0 { store.setRightTouchHoldAction(selected) } }
                         )) {
+                            if touch.rightTouchHold.value == nil {
+                                Text(touch.rawRightTouchHoldNibble.map { "Unmapped (Code \($0))" } ?? "Unknown")
+                                    .tag(TouchHoldAction?.none)
+                            }
                             ForEach(TouchHoldAction.allCases) { action in
-                                Text(action.displayName).tag(action)
+                                Text(action.displayName).tag(Optional(action))
                             }
                         }
-                        .frame(width: 190)
+                        .frame(width: 210)
                         .disabled(!readyToEdit)
                     }
                 }
@@ -541,9 +549,38 @@ struct SettingsWindowView: View {
     private var findMyEarbudsSection: some View {
         let connected = store.deviceState.connectionState.isConnected
         let findMy = store.deviceState.findMy
+        let leftPlacement = store.deviceState.leftPlacement
+        let rightPlacement = store.deviceState.rightPlacement
+        let isWearingAny = leftPlacement == .wearing || rightPlacement == .wearing
+        let isAnyInCase = leftPlacement == .inCase
+            || leftPlacement == .inClosedCase
+            || rightPlacement == .inCase
+            || rightPlacement == .inClosedCase
 
         return VStack(alignment: .leading, spacing: 16) {
             sectionHeader("Find My Earbuds", subtitle: "Emit an audible tone on your left, right, or both earbuds.")
+
+            if isWearingAny {
+                Label(
+                    "One or both earbuds are currently worn — BudsBar will send wear-safe ring mode (id=166). Wait 2–3 seconds for volume ramp-up, or remove earbuds for full chime volume.",
+                    systemImage: "ear.trianglebadge.exclamationmark"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            } else if isAnyInCase {
+                Label(
+                    "One or both earbuds are inside the charging case — open the lid or remove them to hear the locator chime.",
+                    systemImage: "exclamationmark.triangle"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
 
             Label(findMy.availabilityWarning, systemImage: "exclamationmark.triangle")
                 .font(.caption)
@@ -587,6 +624,10 @@ struct SettingsWindowView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.orange)
                     }
+
+                    Text("Ensure both earbuds are out of your ears and out of the charging case, then wait 2–3 seconds for the chime volume to ramp up.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 .padding(6)
             }
