@@ -9,6 +9,7 @@ public struct DecodedStatusTelemetry: Sendable, Equatable {
     public let rightPlacement: PlacementState
     public let isCoupled: TelemetryValue<Bool>
     public let noiseControl: NoiseControlSettings?
+    public let equalizerPreset: TelemetryValue<EqualizerPreset>?
 
     public init(
         revision: TelemetryValue<Int> = .unknown,
@@ -16,7 +17,8 @@ public struct DecodedStatusTelemetry: Sendable, Equatable {
         leftPlacement: PlacementState = .unknown,
         rightPlacement: PlacementState = .unknown,
         isCoupled: TelemetryValue<Bool> = .unknown,
-        noiseControl: NoiseControlSettings? = nil
+        noiseControl: NoiseControlSettings? = nil,
+        equalizerPreset: TelemetryValue<EqualizerPreset>? = nil
     ) {
         self.revision = revision
         self.battery = battery
@@ -24,6 +26,22 @@ public struct DecodedStatusTelemetry: Sendable, Equatable {
         self.rightPlacement = rightPlacement
         self.isCoupled = isCoupled
         self.noiseControl = noiseControl
+        self.equalizerPreset = equalizerPreset
+    }
+}
+
+/// Decoded response from `CUSTOM_EQUALIZE_RECV` (MsgID 105 / 0x69).
+public struct DecodedCustomEqualizer: Sendable, Equatable {
+    public let presetCount: Int
+    public let bandCount: Int
+    public let presetCurves: [[Int]]
+    public let customBands: [Int]
+
+    public init(presetCount: Int, bandCount: Int, presetCurves: [[Int]], customBands: [Int]) {
+        self.presetCount = presetCount
+        self.bandCount = bandCount
+        self.presetCurves = presetCurves
+        self.customBands = customBands
     }
 }
 
@@ -77,14 +95,15 @@ public enum DeviceTelemetryDecoder: Sendable {
             leftPlacement: leftPlacement,
             rightPlacement: rightPlacement,
             isCoupled: .known(isCoupled),
-            noiseControl: nil
+            noiseControl: nil,
+            equalizerPreset: nil
         )
     }
 
     /// Decodes `EXTENDED_STATUS_UPDATED` (MsgID 97 / 0x61) payload for Galaxy Buds3 Pro (SM-R630).
-    /// Monitoring + Noise Control offsets:
+    /// Monitoring + Equalizer + Noise Control offsets:
     /// `[0]` revision, `[2]` batteryL, `[3]` batteryR, `[4]` isCoupled,
-    /// `[6]` placement, `[7]` batteryCase, `[12]` noiseControlMode,
+    /// `[6]` placement, `[7]` batteryCase, `[9]` equalizerMode, `[12]` noiseControlMode,
     /// `[23]` ambientVolume, `[24]` ancLevel, `[26]` detectConversations,
     /// `[27]` detectConversationsDuration, `[28]` ncWithOneEarbud,
     /// `[29]` ambientCustomOn, `[30]` ambientCustom L/R nibbles, `[31]` ambientCustomTone,
@@ -118,6 +137,10 @@ public enum DeviceTelemetryDecoder: Sendable {
             rightCharging = .unknown
             caseCharging = .unknown
         }
+
+        let eqPreset: TelemetryValue<EqualizerPreset> = payload.count > 9
+            ? EqualizerPreset(rawValue: payload[base + 9]).map { .known($0) } ?? .unknown
+            : .unknown
 
         let mode: TelemetryValue<NoiseControlMode> = payload.count > 12
             ? NoiseControlMode(rawValue: payload[base + 12]).map { .known($0) } ?? .unknown
@@ -199,7 +222,8 @@ public enum DeviceTelemetryDecoder: Sendable {
             leftPlacement: leftPlacement,
             rightPlacement: rightPlacement,
             isCoupled: .known(isCoupled),
-            noiseControl: noiseSettings
+            noiseControl: noiseSettings,
+            equalizerPreset: eqPreset
         )
     }
 
@@ -209,12 +233,58 @@ public enum DeviceTelemetryDecoder: Sendable {
         return NoiseControlMode(rawValue: firstByte)
     }
 
+    /// Decodes `CUSTOM_EQUALIZE_RECV` (MsgID 105 / 0x69):
+    /// `[0] presetCount`, `[1] bandCount`,
+    /// `[(presetCount - 1) * bandCount]` preset curves (omitting the flat Normal preset),
+    /// followed by `[bandCount]` stored custom band gains (signed `Int8` in `-10...10`).
+    public static func decodeCustomEqualizerData(_ payload: Data) -> DecodedCustomEqualizer? {
+        guard payload.count >= 2 else { return nil }
+        let base = payload.startIndex
+        let presetCount = Int(payload[base])
+        let bandCount = Int(payload[base + 1])
+
+        guard presetCount >= 1, bandCount >= 1, bandCount <= 32 else {
+            return nil
+        }
+
+        let presetTableBytes = (presetCount - 1) * bandCount
+        let customOffset = 2 + presetTableBytes
+        guard customOffset + bandCount <= payload.count else {
+            return nil
+        }
+
+        var curves: [[Int]] = [Array(repeating: 0, count: bandCount)]
+        for presetIdx in 0..<(presetCount - 1) {
+            let start = base + 2 + (presetIdx * bandCount)
+            var curve: [Int] = []
+            curve.reserveCapacity(bandCount)
+            for b in 0..<bandCount {
+                let signed = Int(Int8(bitPattern: payload[start + b]))
+                curve.append(min(max(signed, CustomEqualizerProfile.gainRange.lowerBound), CustomEqualizerProfile.gainRange.upperBound))
+            }
+            curves.append(curve)
+        }
+
+        var customBands: [Int] = []
+        customBands.reserveCapacity(bandCount)
+        for b in 0..<bandCount {
+            let signed = Int(Int8(bitPattern: payload[base + customOffset + b]))
+            customBands.append(min(max(signed, CustomEqualizerProfile.gainRange.lowerBound), CustomEqualizerProfile.gainRange.upperBound))
+        }
+
+        return DecodedCustomEqualizer(
+            presetCount: presetCount,
+            bandCount: bandCount,
+            presetCurves: curves,
+            customBands: customBands
+        )
+    }
+
     /// Decodes read-only firmware version strings from `DEBUG_BUILD_INFO` (40) or `VERSION_INFO` (99).
     /// Rejects empty or non-printable payloads as `.unknown`.
     public static func decodeFirmwareVersion(_ payload: Data) -> TelemetryValue<String> {
         guard !payload.isEmpty else { return .unknown }
 
-        // Strip trailing/embedded NUL bytes before UTF-8 decoding.
         let nonNullBytes = payload.prefix { $0 != 0x00 }
         guard !nonNullBytes.isEmpty,
               let rawString = String(data: nonNullBytes, encoding: .utf8) else {
@@ -230,8 +300,6 @@ public enum DeviceTelemetryDecoder: Sendable {
         return .known(trimmed)
     }
 
-    /// Samsung SPP reports `0` or values `> 100` (e.g., `0xFF`) when an earbud is disconnected
-    /// or the charging case is closed/unreadable. Only `1...100` is treated as a known percentage.
     private static func decodeBatteryPercent(_ raw: UInt8) -> TelemetryValue<Int> {
         guard raw >= 1 && raw <= 100 else {
             return .unknown
@@ -241,16 +309,11 @@ public enum DeviceTelemetryDecoder: Sendable {
 
     private static func decodePlacement(_ rawNibble: UInt8) -> PlacementState {
         switch rawNibble {
-        case 1:
-            return .wearing
-        case 2:
-            return .notWearing
-        case 3:
-            return .inCase
-        case 4:
-            return .inClosedCase
-        default:
-            return .unknown
+        case 1: return .wearing
+        case 2: return .notWearing
+        case 3: return .inCase
+        case 4: return .inClosedCase
+        default: return .unknown
         }
     }
 }
