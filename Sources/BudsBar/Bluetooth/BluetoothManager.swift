@@ -6,7 +6,7 @@ public actor BluetoothManager {
     private let discovery: any DeviceDiscoveryProtocol
     private let connection: BluetoothConnection
     private let logger: DiagnosticsLogger
-    private let autoReconnectPolicy: ConnectionPolicy
+    private var autoReconnectPolicy: ConnectionPolicy
 
     private var stateContinuation: AsyncStream<DeviceState>.Continuation?
     private var incomingDataContinuation: AsyncStream<Data>.Continuation?
@@ -43,6 +43,11 @@ public actor BluetoothManager {
             capturedDataCont = continuation
         }
         self.incomingDataContinuation = capturedDataCont
+    }
+
+    public func updateConnectionPolicy(_ newPolicy: ConnectionPolicy) async {
+        autoReconnectPolicy = newPolicy
+        await connection.updatePolicy(newPolicy)
     }
 
     /// Starts observing transport events. Safe to call once at startup.

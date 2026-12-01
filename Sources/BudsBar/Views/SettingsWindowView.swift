@@ -575,13 +575,99 @@ struct SettingsWindowView: View {
                 .padding(6)
             }
 
-            GroupBox("Automation & Local History") {
-                Text("Launch at login (SMAppService), configurable retry limits, and optional local battery history controls will be enabled here in Phase 10 once their persistence backend is implemented.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(6)
+            GroupBox("Automation & Startup") {
+                let auto = store.automation
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Launch BudsBar at Login", isOn: Binding(
+                        get: { store.launchAtLoginStatus.isEnabled },
+                        set: { store.setLaunchAtLogin($0) }
+                    ))
+                    .disabled(store.launchAtLoginStatus == .requiresAppBundle)
+
+                    Text("Login Item Status: \(store.launchAtLoginStatus.displayLabel)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Divider()
+
+                    Toggle("Auto-Connect on Launch", isOn: Binding(
+                        get: { auto.autoConnectOnLaunch },
+                        set: { store.updateAutomation(updatingAutomation(auto, autoConnectOnLaunch: $0)) }
+                    ))
+
+                    Toggle("Auto-Reconnect After Temporary Disconnect", isOn: Binding(
+                        get: { auto.autoReconnectOnDrop },
+                        set: { store.updateAutomation(updatingAutomation(auto, autoReconnectOnDrop: $0)) }
+                    ))
+
+                    HStack {
+                        Text("Max Reconnect Retries (\(auto.maxReconnectRetries))")
+                        Spacer()
+                        Stepper(
+                            value: Binding(
+                                get: { auto.maxReconnectRetries },
+                                set: { store.updateAutomation(updatingAutomation(auto, maxReconnectRetries: $0)) }
+                            ),
+                            in: 0...10
+                        ) {
+                            EmptyView()
+                        }
+                        .disabled(!auto.autoReconnectOnDrop)
+                    }
+                }
+                .padding(6)
+            }
+
+            GroupBox("Local Battery & Connection History") {
+                let auto = store.automation
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Record Minimal Local Battery & Connection History", isOn: Binding(
+                        get: { auto.historyEnabled },
+                        set: { store.updateAutomation(updatingAutomation(auto, historyEnabled: $0)) }
+                    ))
+
+                    infoRow("Stored Records", "\(store.historySummary.totalRecords) (max \(auto.maxHistoryEntries))")
+                    infoRow("Low-Battery Events", "\(store.historySummary.lowBatteryEventCount)")
+                    if let lastDuration = store.historySummary.lastSessionDurationSeconds {
+                        infoRow("Last Session Duration", "\(Int(lastDuration.rounded()))s")
+                    }
+
+                    HStack {
+                        Button("Refresh Summary") {
+                            store.refreshHistorySummary()
+                        }
+                        .controlSize(.small)
+
+                        Button("Delete All History", role: .destructive) {
+                            store.deleteAllHistory()
+                        }
+                        .controlSize(.small)
+                        .disabled(store.historySummary.totalRecords == 0)
+                    }
+                }
+                .padding(6)
             }
         }
+    }
+
+    private func updatingAutomation(
+        _ base: AutomationPreferences,
+        autoConnectOnLaunch: Bool? = nil,
+        autoReconnectOnDrop: Bool? = nil,
+        maxReconnectRetries: Int? = nil,
+        historyEnabled: Bool? = nil
+    ) -> AutomationPreferences {
+        AutomationPreferences(
+            autoConnectOnLaunch: autoConnectOnLaunch ?? base.autoConnectOnLaunch,
+            autoReconnectOnDrop: autoReconnectOnDrop ?? base.autoReconnectOnDrop,
+            maxReconnectRetries: maxReconnectRetries ?? base.maxReconnectRetries,
+            reconnectBaseDelaySeconds: base.reconnectBaseDelaySeconds,
+            statusRefreshIntervalSeconds: base.statusRefreshIntervalSeconds,
+            launchAtLoginEnabled: base.launchAtLoginEnabled,
+            preferredDeviceAddress: base.preferredDeviceAddress,
+            historyEnabled: historyEnabled ?? base.historyEnabled,
+            maxHistoryEntries: base.maxHistoryEntries
+        )
     }
 
     // MARK: - 7. Notifications

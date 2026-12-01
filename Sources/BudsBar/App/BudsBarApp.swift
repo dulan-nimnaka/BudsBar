@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Main-actor UI state store coordinating `BluetoothManager`, `DeviceMonitor`,
-/// `ConnectionAnnouncer`, local preference stores, and bounded redacted diagnostics.
+/// `ConnectionAnnouncer`, `AutomationController`, local preference stores, and bounded redacted diagnostics.
 @MainActor
 @Observable
 public final class AppStateStore {
@@ -12,6 +12,9 @@ public final class AppStateStore {
     public private(set) var permissionStatus: BluetoothPermissionStatus = .unknown
     public private(set) var appearance: AppearancePreferences
     public private(set) var announcements: AnnouncementPreferences
+    public private(set) var automation: AutomationPreferences
+    public private(set) var launchAtLoginStatus: LaunchAtLoginState
+    public private(set) var historySummary: BatteryHistorySummary = .empty
     public private(set) var availableVoices: [VoiceOption] = []
     public private(set) var savedEQProfiles: [CustomEqualizerProfile] = []
     public private(set) var savedTouchBackup: SavedTouchControlProfile?
@@ -21,10 +24,13 @@ public final class AppStateStore {
     private let bluetoothManager: BluetoothManager?
     private let deviceMonitor: DeviceMonitor?
     private let connectionAnnouncer: ConnectionAnnouncer?
+    private let automationController: AutomationController?
+    private let launchAtLoginService: any LaunchAtLoginProtocol
     private let speechOutput: (any SpeechOutputProtocol)?
     private let logger: DiagnosticsLogger?
     private let appearanceStore: AppearancePreferencesStore
     private let announcementStore: AnnouncementPreferencesStore
+    private let automationStore: AutomationPreferencesStore
     private let eqProfileStore: EqualizerProfileStore
     private let touchBackupStore: TouchControlProfileStore
     private var stateObservationTask: Task<Void, Never>?
@@ -36,10 +42,13 @@ public final class AppStateStore {
         bluetoothManager: BluetoothManager? = nil,
         deviceMonitor: DeviceMonitor? = nil,
         connectionAnnouncer: ConnectionAnnouncer? = nil,
+        automationController: AutomationController? = nil,
+        launchAtLoginService: any LaunchAtLoginProtocol = SMAppServiceLaunchAtLogin(),
         speechOutput: (any SpeechOutputProtocol)? = nil,
         logger: DiagnosticsLogger? = nil,
         appearanceStore: AppearancePreferencesStore = AppearancePreferencesStore(),
         announcementStore: AnnouncementPreferencesStore = AnnouncementPreferencesStore(),
+        automationStore: AutomationPreferencesStore = AutomationPreferencesStore(),
         eqProfileStore: EqualizerProfileStore = EqualizerProfileStore(),
         touchBackupStore: TouchControlProfileStore = TouchControlProfileStore()
     ) {
@@ -48,14 +57,19 @@ public final class AppStateStore {
         self.bluetoothManager = bluetoothManager
         self.deviceMonitor = deviceMonitor
         self.connectionAnnouncer = connectionAnnouncer
+        self.automationController = automationController
+        self.launchAtLoginService = launchAtLoginService
         self.speechOutput = speechOutput
         self.logger = logger
         self.appearanceStore = appearanceStore
         self.announcementStore = announcementStore
+        self.automationStore = automationStore
         self.eqProfileStore = eqProfileStore
         self.touchBackupStore = touchBackupStore
         self.appearance = appearanceStore.load()
         self.announcements = announcementStore.load()
+        self.automation = automationStore.load()
+        self.launchAtLoginStatus = launchAtLoginService.currentStatus()
         self.availableVoices = speechOutput?.availableVoices() ?? []
         self.savedEQProfiles = eqProfileStore.loadProfiles()
         self.savedTouchBackup = touchBackupStore.loadBackup()
@@ -74,14 +88,26 @@ public final class AppStateStore {
                 await connectionAnnouncer.handleStateChange(newState)
             }
         }
+        if let automationController {
+            Task { [weak self] in
+                await automationController.handleStateChange(newState)
+                let summary = await automationController.historySummary()
+                await MainActor.run {
+                    self?.historySummary = summary
+                }
+            }
+        }
     }
 
     public func reloadLocalStores() {
         appearance = appearanceStore.load()
         announcements = announcementStore.load()
+        automation = automationStore.load()
+        launchAtLoginStatus = launchAtLoginService.currentStatus()
         availableVoices = speechOutput?.availableVoices() ?? availableVoices
         savedEQProfiles = eqProfileStore.loadProfiles()
         savedTouchBackup = touchBackupStore.loadBackup()
+        refreshHistorySummary()
         onStatusPresentationChanged?()
     }
 
@@ -93,6 +119,26 @@ public final class AppStateStore {
             Task {
                 await connectionAnnouncer.updatePreferences(currentPrefs)
                 _ = await connectionAnnouncer.requestNotificationAuthorization()
+            }
+        }
+
+        if let automationController {
+            let currentAuto = automation
+            let lowThreshold = announcements.lowBatteryThresholdPercent
+            Task { [weak self] in
+                await automationController.updatePreferences(currentAuto)
+                await automationController.updateLowBatteryThreshold(lowThreshold)
+                let summary = await automationController.historySummary()
+                await MainActor.run {
+                    self?.historySummary = summary
+                }
+            }
+        }
+
+        if let bluetoothManager {
+            let policy = automation.makeConnectionPolicy()
+            Task {
+                await bluetoothManager.updateConnectionPolicy(policy)
             }
         }
 
@@ -127,7 +173,7 @@ public final class AppStateStore {
 
     // MARK: - Discovery & Connection
 
-    public func refreshPairedDevices() {
+    public func refreshPairedDevices(autoConnectIfConfigured: Bool = false) {
         guard let bluetoothManager else { return }
         Task { [weak self] in
             let permission = await bluetoothManager.permissionStatus()
@@ -139,11 +185,35 @@ public final class AppStateStore {
                     self?.lastSelectedDevice = first
                 }
             }
+
+            if autoConnectIfConfigured, let self, !self.deviceState.connectionState.isConnected {
+                if let automationController = self.automationController,
+                   let target = await automationController.selectAutoConnectDevice(from: found) {
+                    await MainActor.run {
+                        self.connect(to: target)
+                    }
+                }
+            }
         }
     }
 
     public func connect(to device: DiscoveredBluetoothDevice) {
         lastSelectedDevice = device
+        if automation.preferredDeviceAddress != device.address {
+            updateAutomation(
+                AutomationPreferences(
+                    autoConnectOnLaunch: automation.autoConnectOnLaunch,
+                    autoReconnectOnDrop: automation.autoReconnectOnDrop,
+                    maxReconnectRetries: automation.maxReconnectRetries,
+                    reconnectBaseDelaySeconds: automation.reconnectBaseDelaySeconds,
+                    statusRefreshIntervalSeconds: automation.statusRefreshIntervalSeconds,
+                    launchAtLoginEnabled: automation.launchAtLoginEnabled,
+                    preferredDeviceAddress: device.address,
+                    historyEnabled: automation.historyEnabled,
+                    maxHistoryEntries: automation.maxHistoryEntries
+                )
+            )
+        }
         guard let bluetoothManager else { return }
         Task {
             try? await bluetoothManager.connect(to: device)
@@ -290,6 +360,11 @@ public final class AppStateStore {
                 await connectionAnnouncer.updatePreferences(updated)
             }
         }
+        if let automationController {
+            Task {
+                await automationController.updateLowBatteryThreshold(updated.lowBatteryThresholdPercent)
+            }
+        }
     }
 
     public func triggerTestAnnouncement() {
@@ -297,6 +372,66 @@ public final class AppStateStore {
         let snapshot = deviceState
         Task {
             await connectionAnnouncer.triggerTestAnnouncement(for: snapshot)
+        }
+    }
+
+    // MARK: - Smart Automation & Local History (Phase 10)
+
+    public func updateAutomation(_ updated: AutomationPreferences) {
+        automation = updated
+        automationStore.save(updated)
+        if let automationController {
+            Task { [weak self] in
+                await automationController.updatePreferences(updated)
+                let summary = await automationController.historySummary()
+                await MainActor.run {
+                    self?.historySummary = summary
+                }
+            }
+        }
+        if let bluetoothManager {
+            let policy = updated.makeConnectionPolicy()
+            Task {
+                await bluetoothManager.updateConnectionPolicy(policy)
+            }
+        }
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        let resultingState = launchAtLoginService.setEnabled(enabled)
+        launchAtLoginStatus = resultingState
+        updateAutomation(
+            AutomationPreferences(
+                autoConnectOnLaunch: automation.autoConnectOnLaunch,
+                autoReconnectOnDrop: automation.autoReconnectOnDrop,
+                maxReconnectRetries: automation.maxReconnectRetries,
+                reconnectBaseDelaySeconds: automation.reconnectBaseDelaySeconds,
+                statusRefreshIntervalSeconds: automation.statusRefreshIntervalSeconds,
+                launchAtLoginEnabled: resultingState.isEnabled,
+                preferredDeviceAddress: automation.preferredDeviceAddress,
+                historyEnabled: automation.historyEnabled,
+                maxHistoryEntries: automation.maxHistoryEntries
+            )
+        )
+    }
+
+    public func refreshHistorySummary() {
+        guard let automationController else { return }
+        Task { [weak self] in
+            let summary = await automationController.historySummary()
+            await MainActor.run {
+                self?.historySummary = summary
+            }
+        }
+    }
+
+    public func deleteAllHistory() {
+        guard let automationController else { return }
+        Task { [weak self] in
+            await automationController.deleteAllHistory()
+            await MainActor.run {
+                self?.historySummary = .empty
+            }
         }
     }
 
@@ -464,6 +599,8 @@ final class StatusBarController: NSObject {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let logger = DiagnosticsLogger()
     private let speechOutput = AVFoundationSpeechAnnouncer()
+    private let historyStore = BatteryHistoryStore()
+    private let launchAtLoginService = SMAppServiceLaunchAtLogin()
     private lazy var notificationService = MacOSNotificationService(logger: logger)
     private lazy var audioMonitor = CoreAudioDeviceMonitor()
     private lazy var connectionAnnouncer = ConnectionAnnouncer(
@@ -472,12 +609,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         audioMonitor: audioMonitor,
         logger: logger
     )
+    private lazy var automationController = AutomationController(historyStore: historyStore)
     private lazy var bluetoothManager = BluetoothManager(logger: logger)
     private lazy var deviceMonitor = DeviceMonitor(bluetoothManager: bluetoothManager, logger: logger)
     private lazy var store = AppStateStore(
         bluetoothManager: bluetoothManager,
         deviceMonitor: deviceMonitor,
         connectionAnnouncer: connectionAnnouncer,
+        automationController: automationController,
+        launchAtLoginService: launchAtLoginService,
         speechOutput: speechOutput,
         logger: logger
     )
@@ -487,7 +627,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         store.startObserving()
-        store.refreshPairedDevices()
+        store.refreshPairedDevices(autoConnectIfConfigured: true)
         statusBarController = StatusBarController(store: store, settingsController: settingsController)
         Task { [logger] in
             await logger.log(.info, category: "App", "BudsBar launched")
