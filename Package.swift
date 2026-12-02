@@ -14,7 +14,9 @@ let package = Package(
             name: "BudsBar",
             path: "Sources/BudsBar",
             exclude: [
-                "Resources/Info.plist"
+                "Resources/Info.plist",
+                "Resources/AppIcon.png",
+                "Resources/AppIcon.icns"
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
