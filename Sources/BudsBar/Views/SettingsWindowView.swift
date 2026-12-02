@@ -1084,7 +1084,7 @@ struct SettingsWindowView: View {
     // MARK: - 10. About
 
     private var aboutSection: some View {
-        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.11.0-dev"
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
         return VStack(alignment: .leading, spacing: 16) {
             sectionHeader("About BudsBar", subtitle: "Native macOS menu bar companion for Samsung Galaxy Buds3 Pro (SM-R630).")
 

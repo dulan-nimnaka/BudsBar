@@ -53,7 +53,7 @@ public enum DiagnosticsReportBuilder: Sendable {
         }
 
         public static func current(bundle: Bundle = .main) -> EnvironmentSnapshot {
-            let version = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.11.0-dev"
+            let version = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
             let os = ProcessInfo.processInfo.operatingSystemVersionString
             #if arch(arm64)
             let arch = "arm64"

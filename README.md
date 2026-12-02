@@ -22,7 +22,7 @@ Native macOS 14+ (Apple Silicon) menu bar companion for **Samsung Galaxy Buds3 P
 ## Building, Testing & Packaging
 
 ```bash
-# Run the full Swift 6 automated test suite (57 tests across 12 suites)
+# Run the full Swift 6 automated test suite (62 tests across 12 suites)
 ./Scripts/test.sh
 
 # Build Release binary (arm64)
@@ -38,7 +38,7 @@ Native macOS 14+ (Apple Silicon) menu bar companion for **Samsung Galaxy Buds3 P
 ### Code Signing & Hardware Notes
 
 - **Ad-Hoc Local Builds:** By default, `./Scripts/package-app.sh` applies an **ad-hoc signature** (`codesign --sign -`). Local ad-hoc builds are **not** Apple Developer ID signed or notarised; macOS Gatekeeper may require right-clicking `BudsBar.app` → **Open** on first launch. To sign with your own Developer ID certificate, set `BUDSBAR_SIGN_IDENTITY="Developer ID Application: ..."` before running `Scripts/package-app.sh`.
-- **Hardware Compatibility:** Protocol framing and `SM-R630` opcodes are verified via clean-room specification and deterministic mock RFCOMM tests (`57/57` passing). Physical `SM-R630` live hardware validation is ongoing; firmware flashing is strictly disabled.
+- **Hardware Compatibility:** Verified on physical Samsung Galaxy Buds3 Pro (`SM-R630`) over live macOS RFCOMM (connection, battery/placement telemetry, noise control, DSP equalizer, touch lock/hold mapping, and Find My payloads) alongside `62/62` deterministic automated Swift 6 tests. Firmware flashing is strictly disabled.
 
 ## Security & Privacy
 
