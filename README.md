@@ -2,6 +2,10 @@
 
 Native macOS 14+ (Apple Silicon) menu bar companion for **Samsung Galaxy Buds3 Pro (`SM-R630`)**, written in **Swift 6** with strict concurrency and **zero third-party runtime dependencies**.
 
+## Demo
+
+https://github.com/user-attachments/assets/e4296285-b325-4e14-b0fb-a113d403aeef
+
 ## Features
 
 - **Menu Bar Quick Panel & 10-Section Settings:** Native AppKit `NSStatusItem` / `NSPopover` and SwiftUI Settings supporting Light/Dark mode, VoiceOver, and keyboard navigation.
